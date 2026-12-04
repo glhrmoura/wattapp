@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -68,7 +66,6 @@ type command struct {
 
 type bridge struct {
 	client     *whatsmeow.Client
-	outMu      sync.Mutex
 	names      sync.Map
 	ctx        context.Context
 	selfUser   string
@@ -79,6 +76,7 @@ type bridge struct {
 	db         *sql.DB
 	blockMu    sync.Mutex
 	blockHash  string
+	sink       func(outEvent)
 }
 
 func (b *bridge) emitSetting(raw types.JID, key string, value bool) {
@@ -357,13 +355,9 @@ func (b *bridge) downloadMedia(chat types.JID, id, path string, media *mediaInfo
 }
 
 func (b *bridge) emit(e outEvent) {
-	data, err := json.Marshal(e)
-	if err != nil {
-		return
+	if b.sink != nil {
+		b.sink(e)
 	}
-	b.outMu.Lock()
-	defer b.outMu.Unlock()
-	os.Stdout.Write(append(data, '\n'))
 }
 
 func (b *bridge) fail(context string, err error) {
@@ -1243,117 +1237,115 @@ func (b *bridge) emitContacts() {
 	b.emit(outEvent{"type": "contacts", "contacts": list})
 }
 
-func (b *bridge) readCommands() {
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 1024*1024), 16*1024*1024)
-	for scanner.Scan() {
-		var cmd command
-		if err := json.Unmarshal(scanner.Bytes(), &cmd); err != nil {
-			continue
+func (b *bridge) dispatch(cmd command) {
+	switch cmd.Cmd {
+	case "send":
+		go b.send(cmd)
+	case "react":
+		go b.react(cmd)
+	case "revoke":
+		go b.revoke(cmd)
+	case "edit":
+		go b.edit(cmd)
+	case "members":
+		go b.emitMembers(cmd.Chat)
+	case "profile":
+		go b.emitProfile(cmd.Chat)
+	case "send_media":
+		go b.sendMedia(cmd)
+	case "mark_read":
+		go b.markRead(cmd)
+	case "delete":
+		go b.deleteChat(cmd)
+	case "contacts":
+		go b.emitContacts()
+	case "block":
+		go b.block(cmd)
+	case "archive", "pin", "mute", "read":
+		go b.changeSetting(cmd)
+	case "resolve":
+		go b.resolveChat(cmd.Chat)
+	case "avatar":
+		if jid, err := types.ParseJID(cmd.Chat); err == nil {
+			go b.fetchAvatar(jid, cmd.PictureID)
 		}
-		switch cmd.Cmd {
-		case "send":
-			go b.send(cmd)
-		case "react":
-			go b.react(cmd)
-		case "revoke":
-			go b.revoke(cmd)
-		case "edit":
-			go b.edit(cmd)
-		case "members":
-			go b.emitMembers(cmd.Chat)
-		case "profile":
-			go b.emitProfile(cmd.Chat)
-		case "send_media":
-			go b.sendMedia(cmd)
-		case "mark_read":
-			go b.markRead(cmd)
-		case "delete":
-			go b.deleteChat(cmd)
-		case "contacts":
-			go b.emitContacts()
-		case "block":
-			go b.block(cmd)
-		case "archive", "pin", "mute", "read":
-			go b.changeSetting(cmd)
-		case "resolve":
-			go b.resolveChat(cmd.Chat)
-		case "avatar":
-			if jid, err := types.ParseJID(cmd.Chat); err == nil {
-				go b.fetchAvatar(jid, cmd.PictureID)
-			}
-		case "logout":
-			if err := b.client.Logout(b.ctx); err != nil {
-				b.fail("logout", err)
-			}
-			b.emit(outEvent{"type": "logged_out"})
-			os.Exit(0)
+	case "logout":
+		if err := b.client.Logout(b.ctx); err != nil {
+			b.fail("logout", err)
 		}
+		b.emit(outEvent{"type": "logged_out"})
+		os.Exit(0)
 	}
-	b.client.Disconnect()
-	os.Exit(0)
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: wattapp-bridge <db-path>")
-		os.Exit(2)
+	args := os.Args[1:]
+	if len(args) == 1 && args[0] != "serve" && !strings.HasPrefix(args[0], "-") {
+		runBridge(args[0])
+		return
 	}
+	if len(args) > 0 && args[0] == "serve" {
+		args = args[1:]
+	}
+	runHeadless(args)
+}
+
+func openBridge(dbPath string, sink func(outEvent)) (*bridge, error) {
 	ctx := context.Background()
-	b := &bridge{ctx: ctx, avatarSlot: make(chan struct{}, 4)}
-	b.avatarDir = filepath.Join(filepath.Dir(os.Args[1]), "avatars")
+	b := &bridge{ctx: ctx, avatarSlot: make(chan struct{}, 4), sink: sink}
+	b.avatarDir = filepath.Join(filepath.Dir(dbPath), "avatars")
 	os.MkdirAll(b.avatarDir, 0o755)
-	b.mediaDir = filepath.Join(filepath.Dir(os.Args[1]), "media")
+	b.mediaDir = filepath.Join(filepath.Dir(dbPath), "media")
 	b.mediaSlot = make(chan struct{}, 3)
 	os.MkdirAll(b.mediaDir, 0o755)
 	logger := waLog.Noop
 	store.SetOSInfo("WattApp (macOS)", [3]uint32{1, 0, 0})
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_DESKTOP.Enum()
 
-	dsn := "file:" + os.Args[1] + "?_foreign_keys=on"
+	dsn := "file:" + dbPath + "?_foreign_keys=on"
 	container, err := sqlstore.New(ctx, "sqlite3", dsn, logger)
 	if err != nil {
 		b.fail("database", err)
-		os.Exit(1)
+		return nil, err
 	}
 	b.db, _ = sql.Open("sqlite3", dsn+"&mode=ro")
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		b.fail("device", err)
-		os.Exit(1)
+		return nil, err
 	}
-
 	b.client = whatsmeow.NewClient(device, logger)
 	b.client.EmitAppStateEventsOnFullSync = true
 	b.client.AddEventHandler(b.handle)
-	go b.readCommands()
+	return b, nil
+}
 
-	if b.client.Store.ID == nil {
-		qr, _ := b.client.GetQRChannel(ctx)
+func (b *bridge) start() error {
+	if b.client.Store.ID != nil {
 		if err := b.client.Connect(); err != nil {
 			b.fail("connect", err)
-			os.Exit(1)
+			return err
 		}
-		for item := range qr {
-			switch item.Event {
-			case "code":
-				b.emit(outEvent{"type": "qr", "code": item.Code})
-			case "success":
-				b.emit(outEvent{"type": "paired"})
-			case "timeout":
-				b.emit(outEvent{"type": "qr_timeout"})
-			default:
-				if item.Error != nil {
-					b.fail("pair", item.Error)
-				}
+		return nil
+	}
+	qr, _ := b.client.GetQRChannel(b.ctx)
+	if err := b.client.Connect(); err != nil {
+		b.fail("connect", err)
+		return err
+	}
+	for item := range qr {
+		switch item.Event {
+		case "code":
+			b.emit(outEvent{"type": "qr", "code": item.Code})
+		case "success":
+			b.emit(outEvent{"type": "paired"})
+		case "timeout":
+			b.emit(outEvent{"type": "qr_timeout"})
+		default:
+			if item.Error != nil {
+				b.fail("pair", item.Error)
 			}
 		}
-	} else {
-		if err := b.client.Connect(); err != nil {
-			b.fail("connect", err)
-			os.Exit(1)
-		}
 	}
-
-	select {}
+	return nil
 }
