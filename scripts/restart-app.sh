@@ -9,4 +9,6 @@ for _ in {1..50}; do
 done
 pkill -x WattApp >/dev/null 2>&1 || true
 pkill -x wattapp-bridge >/dev/null 2>&1 || true
-open "$APP_PATH"
+rm -rf /Applications/WattApp.app
+cp -R "$APP_PATH" /Applications/WattApp.app
+open /Applications/WattApp.app

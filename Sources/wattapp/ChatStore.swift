@@ -78,6 +78,7 @@ final class ChatStore {
         baseURL = directory
         try? FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
         deletedIDs = Set(UserDefaults.standard.stringArray(forKey: "deletedChats.\(accountID)") ?? [])
+        readReceipts = UserDefaults.standard.object(forKey: "readReceipts.\(accountID)") as? Bool ?? true
         hasSession = Self.hasPairedDevice(at: baseURL.appendingPathComponent("whatsapp.db").path)
         loadCache()
         holdsEvents = hasSession
@@ -116,6 +117,7 @@ final class ChatStore {
     }
 
     var hasSession = true
+    var readReceipts = true
 
     private static func hasPairedDevice(at path: String) -> Bool {
         guard FileManager.default.fileExists(atPath: path) else { return false }
@@ -622,6 +624,10 @@ final class ChatStore {
                 if let code = event.code { connection = .waitingQR(code) }
             case "qr_timeout":
                 startBridge()
+            case "privacy":
+                guard let enabled = event.readReceipts else { continue }
+                readReceipts = enabled
+                UserDefaults.standard.set(enabled, forKey: "readReceipts.\(accountID)")
             case "paired":
                 connection = .pairing
             case "connected":

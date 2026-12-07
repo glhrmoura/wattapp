@@ -65,6 +65,7 @@ struct BridgeEvent: Decodable {
     var created: Double?
     var owner: String?
     var participants: [BridgeParticipant]?
+    var readReceipts: Bool?
 }
 
 final class WhatsAppBridge: @unchecked Sendable {

@@ -112,7 +112,16 @@ struct Chat: Identifiable, Codable, Hashable {
         get { favorite ?? false }
         set { favorite = newValue }
     }
-    var displayTitle: String { Formatters.phone(title) }
+    var displayTitle: String {
+        guard title.isEmpty || title.contains("@") else { return Formatters.phone(title) }
+        if isGroup { return "Grupo" }
+        return phoneLabel ?? String(id.split(separator: "@").first ?? "")
+    }
+
+    var phoneLabel: String? {
+        guard let user = id.split(separator: "@").first, id.hasSuffix("s.whatsapp.net") else { return nil }
+        return Formatters.phone("+" + user)
+    }
 
     var lastMessage: Message? { messages.last }
     var lastActivity: Date { messages.last?.date ?? .distantPast }
@@ -120,8 +129,8 @@ struct Chat: Identifiable, Codable, Hashable {
 
     var subtitle: String {
         if isGroup { return members.map { $0.joined(separator: ", ") } ?? "Grupo" }
-        guard let user = id.split(separator: "@").first, id.hasSuffix("s.whatsapp.net") else { return "" }
-        return "+" + user
+        guard let phone = phoneLabel, phone != displayTitle else { return "" }
+        return phone
     }
 }
 

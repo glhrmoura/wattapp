@@ -394,9 +394,11 @@ func (b *bridge) contactName(jid types.JID) string {
 }
 
 func (b *bridge) resolveName(jid types.JID, hint string) {
-	if _, done := b.names.LoadOrStore(jid.String(), true); done {
+	named, done := b.names.LoadOrStore(jid.String(), hint != "")
+	if done && (named.(bool) || hint == "") {
 		return
 	}
+	b.names.Store(jid.String(), hint != "")
 	go b.emitName(jid, hint)
 }
 
@@ -860,11 +862,16 @@ func (b *bridge) handle(raw any) {
 			}
 			b.emit(out)
 		}
+	case *events.PrivacySettings:
+		if evt.ReadReceiptsChanged {
+			b.emitPrivacy(evt.NewSettings)
+		}
 	case *events.OfflineSyncCompleted:
 		b.emit(outEvent{"type": "offline_synced"})
 	case *events.Connected:
 		b.emitConnected()
 		go b.syncAllSettings()
+		go b.emitPrivacy(b.client.GetPrivacySettings(b.ctx))
 		go b.refreshBlocklist()
 		go b.resyncLocks()
 	case *events.Picture:
@@ -909,6 +916,13 @@ func (b *bridge) handle(raw any) {
 	case *events.Disconnected:
 		b.emit(outEvent{"type": "disconnected"})
 	}
+}
+
+func (b *bridge) emitPrivacy(settings types.PrivacySettings) {
+	if settings.ReadReceipts == "" {
+		return
+	}
+	b.emit(outEvent{"type": "privacy", "readReceipts": settings.ReadReceipts != types.PrivacySettingNone})
 }
 
 func (b *bridge) emitConnected() {

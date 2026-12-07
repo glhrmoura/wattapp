@@ -593,6 +593,7 @@ final class ImageCache {
 
 struct StatusTicks: View {
     let status: DeliveryStatus
+    @Environment(ChatStore.self) private var store
 
     var body: some View {
         ticks.alignmentGuide(.firstTextBaseline) { $0[.bottom] }
@@ -600,7 +601,7 @@ struct StatusTicks: View {
 
     @ViewBuilder
     private var ticks: some View {
-        switch status {
+        switch status == .read && !store.readReceipts ? .delivered : status {
         case .failed:
             Image(systemName: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(.red)
         case .sending:
