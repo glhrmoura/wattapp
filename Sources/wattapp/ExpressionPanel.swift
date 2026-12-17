@@ -224,14 +224,20 @@ struct StickerGrid: View {
     @AppStorage(StickerFavorites.key) private var favoritesRaw = ""
     @State private var recents: [String] = []
     @State private var section = 0
+    @State private var linkMode = false
+    @State private var link = ""
+    @State private var importing = false
+    @State private var importError: String?
+    @FocusState private var linkFocused: Bool
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+    private let columns = Array(repeating: GridItem(.fixed(80), spacing: 8), count: 4)
     private var favorites: [String] {
         favoritesRaw.split(separator: "\n").map(String.init).filter { FileManager.default.fileExists(atPath: $0) }
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if linkMode { linkBar }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -267,16 +273,83 @@ struct StickerGrid: View {
             .padding(.top, 6)
     }
 
+    private var linkBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                TextField("Link do GIF ou da imagem", text: $link)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($linkFocused)
+                    .onSubmit(importLink)
+                    .disabled(importing)
+                if importing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Criar", action: importLink)
+                        .disabled(StickerImport.link(from: link) == nil)
+                    Button {
+                        linkMode = false
+                        importError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            if let importError {
+                Text(importError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private func startLink() {
+        let clip = NSPasteboard.general.string(forType: .string) ?? ""
+        link = StickerImport.link(from: clip) == nil ? "" : clip.trimmingCharacters(in: .whitespacesAndNewlines)
+        importError = nil
+        linkMode = true
+        linkFocused = true
+    }
+
+    private func importLink() {
+        guard !importing, StickerImport.link(from: link) != nil else { return }
+        importing = true
+        importError = nil
+        let text = link
+        Task {
+            do {
+                let output = try await StickerImport.fromLink(text)
+                importing = false
+                linkMode = false
+                link = ""
+                onPick(output)
+            } catch {
+                importing = false
+                importError = error.localizedDescription
+            }
+        }
+    }
+
     private var createTile: some View {
-        Button(action: create) {
+        Group {
+            tile("photo.badge.plus", "Criar\nfigurinha", action: create)
+            tile("link", "Figurinha\npor link", action: startLink)
+        }
+    }
+
+    private func tile(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             RoundedRectangle(cornerRadius: 10)
                 .fill(Color.primary.opacity(0.08))
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
                     VStack(spacing: 5) {
-                        Image(systemName: "photo.badge.plus")
+                        Image(systemName: icon)
                             .font(.system(size: 16))
-                        Text("Criar\nfigurinha")
+                        Text(title)
                             .font(.system(size: 11.5, weight: .semibold))
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
@@ -292,15 +365,7 @@ struct StickerGrid: View {
 
     private func cell(_ path: String) -> some View {
         let isFavorite = favorites.contains(path)
-        return Group {
-            if let animation = ImageAnimation.load(path: path) {
-                AnimatedImage(animation: animation)
-            } else if let image = ImageCache.shared.image(at: path) {
-                Image(nsImage: image).resizable().scaledToFit()
-            } else {
-                Color.clear
-            }
-        }
+        return StickerThumbnail(path: path)
         .aspectRatio(1, contentMode: .fit)
         .contentShape(Rectangle())
         .onTapGesture { onPick(URL(fileURLWithPath: path)) }
@@ -317,7 +382,7 @@ struct StickerGrid: View {
     private func create() {
         AttachmentPicker.choose(types: [.image]) { urls in
             guard let url = urls.first,
-                  let output = Self.renderSticker(from: url) else { return }
+                  let output = StickerImport.fromFile(url) else { return }
             onPick(output)
         }
     }
@@ -391,5 +456,26 @@ enum StickerFavorites {
         var list = paths.filter { $0 != path }
         if !contains(path) { list.insert(path, at: 0) }
         UserDefaults.standard.set(list.joined(separator: "\n"), forKey: key)
+    }
+}
+
+struct StickerThumbnail: View {
+    let path: String
+    @State private var image: CGImage?
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(decorative: image, scale: 2).resizable().scaledToFit()
+            } else {
+                Color.clear
+            }
+        }
+        .task(id: path) {
+            let path = path
+            image = await Task.detached(priority: .userInitiated) {
+                ImageAnimation.still(path: path, maxPixel: 200)
+            }.value
+        }
     }
 }

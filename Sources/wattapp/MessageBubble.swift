@@ -12,6 +12,7 @@ struct MessageActions {
     var delete: () -> Void
     var reply: (() -> Void)?
     var edit: (() -> Void)?
+    var reactor: (String) -> Reactor = { Reactor(name: $0, colorIndex: 0) }
 }
 
 extension EnvironmentValues {
@@ -31,6 +32,7 @@ struct MessageBubble: View {
     var actions: MessageActions?
     @State private var hovering = false
     @State private var showReactions = false
+    @State private var showReactionDetails = false
     @State private var menuOpen = false
     @State private var expanded = false
 
@@ -200,7 +202,21 @@ struct MessageBubble: View {
         .background(Capsule().fill(scheme == .dark ? Color(white: 0.17) : Color.white))
         .padding(2)
         .background(Capsule().fill(scheme == .dark ? Color.black : Palette.wallpaperLight))
-        .onTapGesture { if let mine = message.reactions?["me"] { actions?.react(mine) } }
+        .contentShape(Capsule())
+        .onTapGesture { showReactionDetails = true }
+        .pointerStyle(.link)
+        .popover(isPresented: $showReactionDetails, arrowEdge: .bottom) { reactionDetails }
+    }
+
+    private var reactionDetails: some View {
+        ReactionDetails(
+            reactions: message.reactions ?? [:],
+            reactor: actions?.reactor ?? { Reactor(name: $0, colorIndex: 0) },
+            onRemove: {
+                showReactionDetails = false
+                if let mine = message.reactions?["me"] { actions?.react(mine) }
+            }
+        )
     }
 
     private var reactionPill: some View {
@@ -217,7 +233,10 @@ struct MessageBubble: View {
         .background(Capsule().fill(scheme == .dark ? Color(white: 0.2) : Color.white))
         .padding(2)
         .background(Capsule().fill(scheme == .dark ? Color.black : Palette.wallpaperLight))
-        .onTapGesture { if let mine = message.reactions?["me"] { actions?.react(mine) } }
+        .contentShape(Capsule())
+        .onTapGesture { showReactionDetails = true }
+        .pointerStyle(.link)
+        .popover(isPresented: $showReactionDetails, arrowEdge: .bottom) { reactionDetails }
     }
 
     private func quoteView(_ quote: QuoteDisplay) -> some View {
@@ -244,6 +263,13 @@ struct MessageBubble: View {
         .padding(.horizontal, image == nil && !isDocument ? 14 : 5)
         .padding(.top, image == nil && !isDocument ? 9 : 5)
         .padding(.bottom, (image == nil && !isDocument) || message.caption != nil ? 9 : 5)
+        .overlay(alignment: .bottomTrailing) {
+            if timestampInCorner {
+                timestamp
+                    .padding(.trailing, image == nil ? 14 : 11)
+                    .padding(.bottom, 6)
+            }
+        }
         .background(
             BubbleShape(isOutgoing: message.isOutgoing, hasTail: isLastInGroup && message.isOutgoing)
                 .fill(fill)
@@ -384,6 +410,14 @@ struct MessageBubble: View {
         return LinkPreview(url: url.absoluteString, title: "", description: "")
     }
 
+    private var timestampInCorner: Bool {
+        if image != nil { return message.caption != nil }
+        if message.revoked ?? false { return false }
+        if message.mediaKind == "audio" { return false }
+        if message.mediaKind == "document" { return message.caption != nil }
+        return !message.isViewOnce
+    }
+
     private func textBody(_ text: String, fill: Bool = false) -> some View {
         let padding = "\u{200B}" + String(repeating: "\u{2007}", count: (message.isOutgoing ? 8 : 6) + (isEdited ? 6 : 0))
         let short = expanded ? nil : RichText.truncated(text)
@@ -403,7 +437,6 @@ struct MessageBubble: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: fill ? .infinity : nil, alignment: .leading)
             }
-            timestamp.offset(y: 3)
         }
         .padding(.horizontal, image == nil ? 0 : 6)
     }

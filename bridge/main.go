@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
@@ -18,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/HugoSmits86/nativewebp"
 	_ "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
@@ -65,18 +65,19 @@ type command struct {
 }
 
 type bridge struct {
-	client     *whatsmeow.Client
-	names      sync.Map
-	ctx        context.Context
-	selfUser   string
-	avatarDir  string
-	avatarSlot chan struct{}
-	mediaDir   string
-	mediaSlot  chan struct{}
-	db         *sql.DB
-	blockMu    sync.Mutex
-	blockHash  string
-	sink       func(outEvent)
+	client       *whatsmeow.Client
+	names        sync.Map
+	reconnecting sync.Mutex
+	ctx          context.Context
+	selfUser     string
+	avatarDir    string
+	avatarSlot   chan struct{}
+	mediaDir     string
+	mediaSlot    chan struct{}
+	db           *sql.DB
+	blockMu      sync.Mutex
+	blockHash    string
+	sink         func(outEvent)
 }
 
 func (b *bridge) emitSetting(raw types.JID, key string, value bool) {
@@ -591,8 +592,83 @@ func messageText(m *waE2E.Message) string {
 		return messageText(m.GetViewOnceMessage().GetMessage())
 	case m.GetEditedMessage() != nil:
 		return messageText(m.GetEditedMessage().GetMessage())
+	case m.GetViewOnceMessageV2() != nil:
+		return messageText(m.GetViewOnceMessageV2().GetMessage())
+	case m.GetDocumentWithCaptionMessage() != nil:
+		return messageText(m.GetDocumentWithCaptionMessage().GetMessage())
+	case m.GetPtvMessage() != nil:
+		return withCaption("🎥 Vídeo", m.GetPtvMessage().GetCaption())
+	case m.GetPollCreationMessage() != nil:
+		return "📊 " + m.GetPollCreationMessage().GetName()
+	case m.GetPollCreationMessageV2() != nil:
+		return "📊 " + m.GetPollCreationMessageV2().GetName()
+	case m.GetPollCreationMessageV3() != nil:
+		return "📊 " + m.GetPollCreationMessageV3().GetName()
+	case m.GetContactsArrayMessage() != nil:
+		return "👥 " + m.GetContactsArrayMessage().GetDisplayName()
+	case m.GetLiveLocationMessage() != nil:
+		return "📍 Localização em tempo real"
+	case m.GetEventMessage() != nil:
+		return "📅 " + m.GetEventMessage().GetName()
+	case m.GetGroupInviteMessage() != nil:
+		return "👥 Convite para o grupo " + m.GetGroupInviteMessage().GetGroupName()
+	case m.GetButtonsMessage().GetContentText() != "":
+		return m.GetButtonsMessage().GetContentText()
+	case m.GetInteractiveMessage().GetBody().GetText() != "":
+		return m.GetInteractiveMessage().GetBody().GetText()
+	case m.GetListMessage() != nil:
+		return firstNonEmpty(m.GetListMessage().GetDescription(), m.GetListMessage().GetTitle())
+	case m.GetButtonsResponseMessage().GetSelectedDisplayText() != "":
+		return m.GetButtonsResponseMessage().GetSelectedDisplayText()
+	case m.GetListResponseMessage() != nil:
+		return m.GetListResponseMessage().GetTitle()
+	case m.GetTemplateButtonReplyMessage() != nil:
+		return m.GetTemplateButtonReplyMessage().GetSelectedDisplayText()
 	}
 	return ""
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (b *bridge) chatOf(info types.MessageInfo) types.JID {
+	chat := b.canonical(info.Chat)
+	if chat.Server != types.HiddenUserServer || info.IsGroup {
+		return chat
+	}
+	alt := info.SenderAlt
+	if info.IsFromMe {
+		alt = info.RecipientAlt
+	}
+	if alt.Server == types.DefaultUserServer {
+		return alt.ToNonAD()
+	}
+	return chat
+}
+
+func (b *bridge) senderOf(info types.MessageInfo) types.JID {
+	sender := b.canonical(info.Sender)
+	if sender.Server == types.HiddenUserServer && info.SenderAlt.Server == types.DefaultUserServer {
+		return info.SenderAlt.ToNonAD()
+	}
+	return sender
+}
+
+func (b *bridge) reconnect() {
+	if b.client.Store.ID == nil || !b.reconnecting.TryLock() {
+		return
+	}
+	defer b.reconnecting.Unlock()
+	b.client.Disconnect()
+	if err := b.client.Connect(); err != nil {
+		b.fail("connect", err)
+	}
 }
 
 func captionOf(m *waE2E.Message) string {
@@ -627,12 +703,12 @@ func withCaption(label, caption string) string {
 }
 
 func (b *bridge) emitMessage(evt *events.Message, history bool, status ...string) {
-	chat := b.canonical(evt.Info.Chat)
+	chat := b.chatOf(evt.Info)
 	if ignored(chat) {
 		return
 	}
 	if r := evt.Message.GetReactionMessage(); r != nil {
-		b.emit(outEvent{"type": "reaction", "chat": chat.String(), "id": r.GetKey().GetID(), "sender": b.canonical(evt.Info.Sender).String(), "fromMe": evt.Info.IsFromMe, "text": r.GetText()})
+		b.emit(outEvent{"type": "reaction", "chat": chat.String(), "id": r.GetKey().GetID(), "sender": b.senderOf(evt.Info).String(), "fromMe": evt.Info.IsFromMe, "text": r.GetText()})
 		return
 	}
 	if p := evt.Message.GetProtocolMessage(); p != nil && p.GetType() == waE2E.ProtocolMessage_REVOKE {
@@ -757,8 +833,8 @@ func (b *bridge) addQuote(out outEvent, chat types.JID, msg *waE2E.Message) {
 
 func (b *bridge) emitInfo(info types.MessageInfo, text string, history bool, media *mediaInfo, msg *waE2E.Message, status ...string) {
 	ext := msg.GetExtendedTextMessage()
-	chat := b.canonical(info.Chat)
-	sender := b.canonical(info.Sender)
+	chat := b.chatOf(info)
+	sender := b.senderOf(info)
 	senderName := info.PushName
 	if senderName == "" && !info.IsFromMe {
 		senderName = b.contactName(sender)
@@ -782,6 +858,9 @@ func (b *bridge) emitInfo(info types.MessageInfo, text string, history bool, med
 	}
 	if len(status) > 0 && status[0] != "" {
 		out["status"] = status[0]
+	}
+	if len(status) > 1 && status[1] == "waiting" {
+		out["waiting"] = true
 	}
 	if ext != nil && (ext.GetMatchedText() != "" || ext.GetTitle() != "") {
 		out["previewURL"] = ext.GetMatchedText()
@@ -816,8 +895,13 @@ func (b *bridge) handle(raw any) {
 	case *events.Message:
 		b.emitMessage(evt, false)
 	case *events.UndecryptableMessage:
-		if evt.UnavailableType == events.UnavailableTypeViewOnce && !ignored(b.canonical(evt.Info.Chat)) {
+		if ignored(b.chatOf(evt.Info)) {
+			break
+		}
+		if evt.UnavailableType == events.UnavailableTypeViewOnce {
 			b.emitInfo(evt.Info, viewOnceText(nil), false, &mediaInfo{kind: "view_once"}, nil)
+		} else if evt.DecryptFailMode != events.DecryptFailHide {
+			b.emitInfo(evt.Info, "⏳ Aguardando mensagem. Isso pode levar alguns instantes.", false, nil, nil, "", "waiting")
 		}
 	case *events.HistorySync:
 		for _, conv := range evt.Data.GetConversations() {
@@ -915,6 +999,10 @@ func (b *bridge) handle(raw any) {
 		b.emit(outEvent{"type": "error", "message": "Sessão aberta em outro lugar"})
 	case *events.Disconnected:
 		b.emit(outEvent{"type": "disconnected"})
+	case *events.KeepAliveTimeout:
+		if evt.ErrorCount >= 2 {
+			go b.reconnect()
+		}
 	}
 }
 
@@ -980,16 +1068,24 @@ func stickerData(data []byte) ([]byte, bool, uint32, uint32, error) {
 		}
 		return data, animated, width, height, nil
 	}
+	if isGIF(data) {
+		if g, err := gif.DecodeAll(bytes.NewReader(data)); err == nil && len(g.Image) > 1 {
+			out, err := animatedSticker(g)
+			if err != nil {
+				return nil, false, 0, 0, err
+			}
+			return out, true, stickerSide, stickerSide, nil
+		}
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, false, 0, 0, err
 	}
-	var buf bytes.Buffer
-	if err := nativewebp.Encode(&buf, img, nil); err != nil {
+	out, err := staticSticker(img)
+	if err != nil {
 		return nil, false, 0, 0, err
 	}
-	bounds := img.Bounds()
-	return buf.Bytes(), false, uint32(bounds.Dx()), uint32(bounds.Dy()), nil
+	return out, false, stickerSide, stickerSide, nil
 }
 
 func optional(value string) *string {
@@ -1279,6 +1375,8 @@ func (b *bridge) dispatch(cmd command) {
 		go b.changeSetting(cmd)
 	case "resolve":
 		go b.resolveChat(cmd.Chat)
+	case "reconnect":
+		go b.reconnect()
 	case "avatar":
 		if jid, err := types.ParseJID(cmd.Chat); err == nil {
 			go b.fetchAvatar(jid, cmd.PictureID)

@@ -28,22 +28,40 @@ final class ImageAnimation {
         return cache
     }()
 
-    static func load(path: String) -> ImageAnimation? {
-        if let cached = cache.object(forKey: path as NSString) { return cached }
+    static func load(path: String, maxPixel: Int = 360) -> ImageAnimation? {
+        let key = "\(maxPixel):\(path)" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
         guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
         let count = CGImageSourceGetCount(source)
         guard count > 1 else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
         var frames: [CGImage] = []
         var delays: [Double] = []
         for index in 0..<count {
-            guard let frame = CGImageSourceCreateImageAtIndex(source, index, nil) else { continue }
+            guard let frame = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { continue }
             frames.append(frame)
             delays.append(delay(source, index))
         }
         guard frames.count > 1 else { return nil }
         let animation = ImageAnimation(frames: frames, delays: delays)
-        cache.setObject(animation, forKey: path as NSString)
+        cache.setObject(animation, forKey: key)
         return animation
+    }
+
+    static func still(path: String, maxPixel: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     private static func delay(_ source: CGImageSource, _ index: Int) -> Double {

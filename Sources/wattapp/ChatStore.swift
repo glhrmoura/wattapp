@@ -66,6 +66,7 @@ final class ChatStore {
     private(set) var isSynced = false
     @ObservationIgnored private var holdsEvents = false
     @ObservationIgnored private var heldEvents: [BridgeEvent] = []
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     private static let immediateEvents: Set<String> = [
         "qr", "qr_timeout", "paired", "connected", "offline_synced", "disconnected", "logged_out", "error"
     ]
@@ -84,6 +85,11 @@ final class ChatStore {
         holdsEvents = hasSession
         startBridge()
         settle(after: .seconds(hasSession ? 20 : 0))
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.bridge?.send(["cmd": "reconnect"]) }
+        }
     }
 
     private func settle(after delay: Duration) {
@@ -212,6 +218,8 @@ final class ChatStore {
     }
 
     func shutdown() {
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
         persistNow()
         bridge?.stop()
     }
@@ -809,7 +817,9 @@ final class ChatStore {
         case "sent": .sent
         default: nil
         }
-        if let m = chats[i].messages.firstIndex(where: { $0.id == id }) {
+        let existing = chats[i].messages.firstIndex(where: { $0.id == id })
+        let replacesPlaceholder = existing.map { (chats[i].messages[$0].waiting ?? false) && !(event.waiting ?? false) } ?? false
+        if let m = existing, !replacesPlaceholder {
             if fromMe, let reported { chats[i].messages[m].status = max(chats[i].messages[m].status, reported) }
             return nil
         }
@@ -846,8 +856,13 @@ final class ChatStore {
                     mediaKind: event.quotedMedia,
                     thumbnail: event.quotedThumb.flatMap { Data(base64Encoded: $0) }
                 )
-            }
+            },
+            waiting: event.waiting
         )
+        if let m = existing {
+            chats[i].messages[m] = message
+            return nil
+        }
         let outOfOrder = (chats[i].messages.last?.date ?? .distantPast) > message.date
         chats[i].messages.append(message)
         let isLive = !(event.history ?? false)

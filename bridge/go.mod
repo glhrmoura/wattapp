@@ -3,7 +3,7 @@ module wattapp/bridge
 go 1.27.3
 
 require (
-	github.com/HugoSmits86/nativewebp v1.3.0
+	github.com/gen2brain/webp v0.6.4
 	github.com/mattn/go-sqlite3 v1.14.53
 	go.mau.fi/whatsmeow v0.0.0-20261107160454-79dc2a8c33df
 	golang.org/x/image v0.24.0
@@ -14,6 +14,7 @@ require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/beeper/argo-go v1.1.2 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
+	github.com/ebitengine/purego v0.10.1 // indirect
 	github.com/elliotchance/orderedmap/v3 v3.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect

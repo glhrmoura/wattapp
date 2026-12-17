@@ -36,6 +36,7 @@ struct Message: Identifiable, Codable, Hashable {
     var linkPreview: LinkPreview?
     var quoted: QuotedMessage?
     var edited: Bool?
+    var waiting: Bool?
 
     var canReply: Bool { !id.hasPrefix("tmp-") && !(revoked ?? false) }
 

@@ -488,8 +488,29 @@ struct ConversationView: View {
             select: { startSelecting(message.id) },
             delete: { startSelecting(message.id) },
             reply: message.canReply ? { store.reply(to: message, in: chatID) } : nil,
-            edit: message.canEdit ? { startEditing(message) } : nil
+            edit: message.canEdit ? { startEditing(message) } : nil,
+            reactor: { reactor($0) }
         )
+    }
+
+    private func reactor(_ key: String) -> Reactor {
+        if key == "me" {
+            let path = store.selfJID.flatMap { store.avatarPath(for: $0) }
+            return Reactor(name: "Você", colorIndex: (store.selfJID ?? "").unicodeScalars.reduce(0) { $0 + Int($1.value) }, avatarPath: path)
+        }
+        if let contact = store.chat(key), !contact.isGroup {
+            return Reactor(name: contact.displayTitle, colorIndex: contact.colorIndex, avatarPath: contact.avatarPath)
+        }
+        let colorIndex = key.unicodeScalars.reduce(0) { $0 + Int($1.value) }
+        guard let chat = store.chat(chatID) else { return Reactor(name: key, colorIndex: colorIndex) }
+        if !chat.isGroup {
+            return Reactor(name: chat.displayTitle, colorIndex: chat.colorIndex, avatarPath: chat.avatarPath)
+        }
+        let known = chat.messages.last { $0.senderJID == key && $0.senderName != nil }?.senderName
+        let user = String(key.split(separator: "@").first ?? "")
+        let name = known.map { $0.hasPrefix("~") ? String($0.dropFirst()) : $0 }
+            ?? (key.hasSuffix("s.whatsapp.net") ? Formatters.phone("+" + user) : user)
+        return Reactor(name: name, colorIndex: colorIndex, avatarPath: store.avatarPath(for: key))
     }
 
     private func startEditing(_ message: Message) {
