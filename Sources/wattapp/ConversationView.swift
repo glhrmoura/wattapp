@@ -180,6 +180,7 @@ struct ConversationView: View {
                 case .poll: PollComposerSheet(chatID: chatID)
                 case .contact: ContactShareSheet(chatID: chatID)
                 case .location: LocationShareSheet(chatID: chatID)
+                case .sticker: StickerMakerSheet(chatID: chatID)
                 }
             }
             .onChange(of: recorder.isRecording) { _, recording in
@@ -357,19 +358,28 @@ struct ConversationView: View {
         HStack(alignment: .bottom, spacing: 10) {
             Button { showAttachMenu.toggle() } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: 18, weight: .regular))
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(showAttachMenu ? Color.white : Color.primary)
+                    .rotationEffect(.degrees(showAttachMenu ? 45 : 0))
                     .frame(width: 36, height: 36)
-                    .background(Circle().fill(Color.primary.opacity(showAttachMenu ? 0.18 : 0.1)))
+                    .background(Circle().fill(showAttachMenu ? AnyShapeStyle(Palette.accent.gradient) : AnyShapeStyle(Color.primary.opacity(0.1))))
                     .contentShape(Circle())
+                    .animation(.spring(response: 0.25, dampingFraction: 0.7), value: showAttachMenu)
             }
                 .buttonStyle(.plain)
                 .pointerStyle(.link)
                 .help("Anexar")
+                .background {
+                    Button("Nova figurinha") { openRich(.sticker) }
+                        .keyboardShortcut("s", modifiers: [.command, .shift])
+                        .opacity(0)
+                        .allowsHitTesting(false)
+                }
                 .popover(isPresented: $showAttachMenu, arrowEdge: .top) {
                     AttachmentMenu(
                         onFiles: { pick(types: [.item]) { Attachment(url: $0, kind: .document) } },
                         onMedia: { pick(types: [.image, .movie], Attachment.media) },
+                        onSticker: { openRich(.sticker) },
                         onAudio: { pick(types: [.audio]) { Attachment(url: $0, kind: .audio) } },
                         onPoll: { openRich(.poll) },
                         onContact: { openRich(.contact) },
@@ -908,7 +918,7 @@ struct ConversationView: View {
 
     private func openRich(_ sheet: RichSheet) {
         showAttachMenu = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { richSheet = sheet }
+        DispatchQueue.main.async { richSheet = sheet }
     }
 
     private func pick(types: [UTType], _ make: @escaping (URL) -> Attachment) {
@@ -1294,7 +1304,7 @@ struct DayChip: View {
 }
 
 enum RichSheet: String, Identifiable {
-    case poll, contact, location
+    case poll, contact, location, sticker
 
     var id: String { rawValue }
 }
