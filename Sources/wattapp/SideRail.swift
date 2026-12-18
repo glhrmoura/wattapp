@@ -7,6 +7,8 @@ struct SideRail: View {
 
     private var section: RailSection {
         if store.isComposing { return .none }
+        if store.showStatus { return .status }
+        if store.showChannels { return .channels }
         if store.showLocked { return .locked }
         return store.showArchived ? .archived : .chats
     }
@@ -17,17 +19,21 @@ struct SideRail: View {
                 .padding(.bottom, 18)
             VStack(spacing: 14) {
                 RailItem(title: "Conversas", systemImage: "bubble.left.and.bubble.right", selectedImage: "bubble.left.and.bubble.right.fill", selected: section == .chats) {
-                    store.leaveLocked()
-                    store.isComposing = false
-                    store.showArchived = false
+                    store.openChatsSection()
+                }
+                RailItem(title: "Status", systemImage: "circle.dashed", selectedImage: "circle.dashed.inset.filled", selected: section == .status, dot: store.hasUnseenStatus) {
+                    store.openStatusSection()
+                }
+                RailItem(title: "Canais", systemImage: "megaphone", selectedImage: "megaphone.fill", selected: section == .channels, dot: store.channelsUnread) {
+                    store.openChannelsSection()
                 }
                 RailItem(title: "Arquivadas", systemImage: "archivebox", selectedImage: "archivebox.fill", selected: section == .archived, dot: store.archivedUnreadCount > 0) {
-                    store.leaveLocked()
-                    store.isComposing = false
+                    store.openChatsSection()
                     store.showArchived = true
                 }
                 RailItem(title: "Trancadas", systemImage: nil, selectedImage: nil, selected: section == .locked, dot: store.lockedUnreadCount > 0) {
                     if store.showLocked {
+                        store.leaveUpdates()
                         store.isComposing = false
                     } else {
                         store.openLocked()
@@ -55,7 +61,7 @@ struct SideRail: View {
 }
 
 private enum RailSection {
-    case chats, archived, locked, none
+    case chats, status, channels, archived, locked, none
 }
 
 private struct RailItem: View {
