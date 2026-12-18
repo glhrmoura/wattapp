@@ -50,6 +50,9 @@ struct Message: Identifiable, Codable, Hashable {
     var starred: Bool?
     var receipts: [String: ReceiptMark]?
     var forwarded: Bool?
+    var serverID: Int?
+    var reactionCounts: [String: Int]?
+    var views: Int?
 
     var isStarred: Bool { starred ?? false }
 
@@ -160,6 +163,8 @@ struct Chat: Identifiable, Codable, Hashable {
     var members: [String]?
     var ephemeral: Int?
     var pinnedMessage: String?
+    var channel: ChannelInfo?
+    var isChannel: Bool { id.hasSuffix("@newsletter") }
     var isLocked: Bool {
         get { locked ?? false }
         set { locked = newValue }
@@ -170,7 +175,8 @@ struct Chat: Identifiable, Codable, Hashable {
         set { favorite = newValue }
     }
     var displayTitle: String {
-        guard title.isEmpty || title.contains("@") else { return Formatters.phone(title) }
+        guard title.isEmpty || title.contains("@") else { return isChannel ? title : Formatters.phone(title) }
+        if isChannel { return "Canal" }
         if isGroup { return "Grupo" }
         return phoneLabel ?? String(id.split(separator: "@").first ?? "")
     }
@@ -185,10 +191,88 @@ struct Chat: Identifiable, Codable, Hashable {
     var colorIndex: Int { id.unicodeScalars.reduce(0) { $0 + Int($1.value) } }
 
     var subtitle: String {
+        if let channel { return channel.followersLabel }
         if isGroup { return members.map { $0.joined(separator: ", ") } ?? "Grupo" }
         guard let phone = phoneLabel, phone != displayTitle else { return "" }
         return phone
     }
+}
+
+struct ChannelInfo: Codable, Hashable {
+    var description: String = ""
+    var followers: Int = 0
+    var role: String = "subscriber"
+    var verified = false
+    var invite: String?
+
+    var isAdmin: Bool { role == "owner" || role == "admin" }
+
+    var link: String? { invite.flatMap { $0.isEmpty ? nil : "https://whatsapp.com/channel/" + $0 } }
+
+    var followersLabel: String {
+        let count = followers.formatted(.number.notation(.compactName).locale(Locale(identifier: "pt_BR")))
+        return followers == 1 ? "1 seguidor" : "\(count) seguidores"
+    }
+}
+
+struct StatusUpdate: Identifiable, Codable, Hashable {
+    static let lifetime: TimeInterval = 24 * 3600
+
+    var id: String
+    var sender: String
+    var rawSender: String?
+    var senderName: String
+    var date: Date
+    var isOwn: Bool
+    var text: String
+    var caption: String?
+    var mediaKind: String?
+    var mediaPath: String?
+    var downloadToken: String?
+    var duration: Int?
+    var argb: UInt32?
+    var seen = false
+    var failed: Bool?
+    var viewers: [String: StatusViewer]?
+
+    var isExpired: Bool { date.addingTimeInterval(Self.lifetime) < .now }
+
+    var isPending: Bool { id.hasPrefix("tmp-") }
+
+    var hasLocalMedia: Bool {
+        guard let mediaPath, !mediaPath.hasSuffix("-thumb.jpg") else { return false }
+        return FileManager.default.fileExists(atPath: mediaPath)
+    }
+
+    var bodyText: String {
+        if mediaKind != nil { return caption ?? "" }
+        return text
+    }
+
+    var previewText: String {
+        switch mediaKind {
+        case "image": return caption.map { "📷 " + $0 } ?? "📷 Foto"
+        case "video": return caption.map { "🎥 " + $0 } ?? "🎥 Vídeo"
+        case "audio": return "🎤 Áudio"
+        case nil: return text
+        default: return text
+        }
+    }
+}
+
+struct StatusViewer: Codable, Hashable {
+    var name: String
+    var date: Date
+}
+
+struct StatusGroup: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let updates: [StatusUpdate]
+
+    var latest: Date { updates.last?.date ?? .distantPast }
+    var allSeen: Bool { updates.allSatisfy(\.seen) }
+    var firstUnseenIndex: Int { updates.firstIndex { !$0.seen } ?? 0 }
 }
 
 struct PresenceInfo: Hashable {
