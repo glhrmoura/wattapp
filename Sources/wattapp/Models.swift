@@ -37,6 +37,31 @@ struct Message: Identifiable, Codable, Hashable {
     var quoted: QuotedMessage?
     var edited: Bool?
     var waiting: Bool?
+    var isVoice: Bool?
+    var downloadToken: String?
+    var downloading: Bool?
+    var played: Bool?
+    var mentions: [String: String]?
+
+    var isVoiceNote: Bool { isVoice ?? true }
+
+    var hasLocalMedia: Bool {
+        guard let mediaPath, !mediaPath.hasSuffix("-thumb.jpg") else { return false }
+        return FileManager.default.fileExists(atPath: mediaPath)
+    }
+
+    var canDownload: Bool { downloadToken != nil && !hasLocalMedia && !(revoked ?? false) }
+
+    var displayText: String { Self.resolveMentions(text, mentions) }
+
+    static func resolveMentions(_ text: String, _ mentions: [String: String]?) -> String {
+        guard let mentions, !mentions.isEmpty else { return text }
+        var result = text
+        for (user, name) in mentions.sorted(by: { $0.key.count > $1.key.count }) {
+            result = result.replacingOccurrences(of: "@" + user, with: "@" + name)
+        }
+        return result
+    }
 
     var canReply: Bool { !id.hasPrefix("tmp-") && !(revoked ?? false) }
 
@@ -49,7 +74,7 @@ struct Message: Identifiable, Codable, Hashable {
 
     var quoteText: String {
         if mediaKind == "sticker" { return "Figurinha" }
-        return text
+        return displayText
     }
 
     var canForward: Bool {

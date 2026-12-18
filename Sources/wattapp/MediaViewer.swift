@@ -9,7 +9,7 @@ struct MediaViewer: View {
     @FocusState private var focused: Bool
 
     private var items: [Message] {
-        chat.messages.filter { $0.mediaKind == "image" && $0.mediaPath != nil }
+        chat.messages.filter { ($0.mediaKind == "image" && $0.mediaPath != nil) || ($0.mediaKind == "video" && $0.hasLocalMedia) }
     }
 
     private var index: Int? {
@@ -94,7 +94,10 @@ struct MediaViewer: View {
 
     private func image(_ message: Message) -> some View {
         Group {
-            if let path = message.mediaPath, let image = ImageCache.shared.image(at: path) {
+            if message.mediaKind == "video", let path = message.mediaPath {
+                VideoPlayback(path: path)
+                    .padding(24)
+            } else if let path = message.mediaPath, let image = ImageCache.shared.image(at: path) {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFit()
@@ -143,7 +146,15 @@ struct MediaViewer: View {
     private func thumbnail(_ item: Message) -> some View {
         let selected = item.id == currentID
         return Group {
-            if let path = item.mediaPath, let image = ImageCache.shared.image(at: path) {
+            if item.mediaKind == "video" {
+                VideoThumbnail(path: item.mediaPath)
+                    .overlay {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white)
+                            .shadow(radius: 2)
+                    }
+            } else if let path = item.mediaPath, let image = ImageCache.shared.image(at: path) {
                 Image(nsImage: image)
                     .resizable()
                     .scaledToFill()

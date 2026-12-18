@@ -531,7 +531,7 @@ struct ChatRow: View {
     }
 
     private func previewText(_ message: Message) -> AttributedString {
-        let text = message.isViewOnce ? AttributedString(message.viewOnceTitle) : RichText.inline(message.text)
+        let text = message.isViewOnce ? AttributedString(message.viewOnceTitle) : RichText.inline(message.displayText)
         if chat.isGroup, let sender = message.senderName { return AttributedString("\(sender.split(separator: " ").first ?? ""): ") + text }
         return text
     }

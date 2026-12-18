@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -24,6 +26,7 @@ import (
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCompanionReg"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
@@ -62,6 +65,7 @@ type command struct {
 	QuotedSender string   `json:"quotedSender"`
 	QuotedText   string   `json:"quotedText"`
 	QuotedFromMe bool     `json:"quotedFromMe"`
+	Mentions     []string `json:"mentions"`
 }
 
 type bridge struct {
@@ -78,6 +82,11 @@ type bridge struct {
 	blockMu      sync.Mutex
 	blockHash    string
 	sink         func(outEvent)
+	retries      sync.Map
+	groupSizes   sync.Map
+	tallyMu      sync.Mutex
+	tally        map[string]*receiptTally
+	tallyOrder   []string
 }
 
 func (b *bridge) emitSetting(raw types.JID, key string, value bool) {
@@ -287,6 +296,10 @@ func mediaOf(m *waE2E.Message) *mediaInfo {
 			}
 		}
 		return &mediaInfo{kind: "audio", download: audio, ext: ext, size: audio.GetFileLength(), seconds: audio.GetSeconds(), waveform: audio.GetWaveform(), ptt: audio.GetPTT()}
+	case m.GetVideoMessage() != nil:
+		return videoMedia(m.GetVideoMessage())
+	case m.GetPtvMessage() != nil:
+		return videoMedia(m.GetPtvMessage())
 	case m.GetDocumentWithCaptionMessage() != nil:
 		return mediaOf(m.GetDocumentWithCaptionMessage().GetMessage())
 	case m.GetEphemeralMessage() != nil:
@@ -295,6 +308,60 @@ func mediaOf(m *waE2E.Message) *mediaInfo {
 		return mediaOf(m.GetViewOnceMessage().GetMessage())
 	}
 	return nil
+}
+
+func videoMedia(v *waE2E.VideoMessage) *mediaInfo {
+	return &mediaInfo{kind: "video", caption: v.GetCaption(), thumb: v.GetJPEGThumbnail(), download: v, ext: ".mp4", size: v.GetFileLength(), seconds: v.GetSeconds()}
+}
+
+type mediaRef struct {
+	Chat       string `json:"c"`
+	RawChat    string `json:"rc"`
+	Sender     string `json:"s"`
+	FromMe     bool   `json:"fm"`
+	IsGroup    bool   `json:"g"`
+	ID         string `json:"id"`
+	Path       string `json:"p"`
+	DirectPath string `json:"dp"`
+	MediaKey   []byte `json:"k"`
+	EncSHA     []byte `json:"e"`
+	SHA        []byte `json:"h"`
+	Type       string `json:"t"`
+}
+
+func (b *bridge) refFor(info types.MessageInfo, chat types.JID, path string, msg whatsmeow.DownloadableMessage) mediaRef {
+	return mediaRef{
+		Chat:       chat.String(),
+		RawChat:    info.Chat.String(),
+		Sender:     info.Sender.String(),
+		FromMe:     info.IsFromMe,
+		IsGroup:    info.IsGroup,
+		ID:         info.ID,
+		Path:       path,
+		DirectPath: msg.GetDirectPath(),
+		MediaKey:   msg.GetMediaKey(),
+		EncSHA:     msg.GetFileEncSHA256(),
+		SHA:        msg.GetFileSHA256(),
+		Type:       string(whatsmeow.GetMediaType(msg)),
+	}
+}
+
+func encodeRef(ref mediaRef) string {
+	data, err := json.Marshal(ref)
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(data)
+}
+
+func decodeRef(token string) (mediaRef, error) {
+	var ref mediaRef
+	data, err := base64.StdEncoding.DecodeString(token)
+	if err != nil {
+		return ref, err
+	}
+	err = json.Unmarshal(data, &ref)
+	return ref, err
 }
 
 func safeName(parts ...string) string {
@@ -321,38 +388,125 @@ func writeFile(path string, data []byte) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func (b *bridge) prepareMedia(chat types.JID, id string, media *mediaInfo, history bool) string {
-	base := filepath.Join(b.mediaDir, safeName(chat.String(), id))
+func (b *bridge) prepareMedia(info types.MessageInfo, chat types.JID, media *mediaInfo, history bool) (string, string) {
+	base := filepath.Join(b.mediaDir, safeName(chat.String(), info.ID))
 	full := base + media.ext
+	token := ""
+	if media.download != nil {
+		token = encodeRef(b.refFor(info, chat, full, media.download))
+	}
 	if _, err := os.Stat(full); err == nil {
-		return full
+		return full, token
 	}
-	if media.kind == "document" && (history || media.size > 25*1024*1024) {
-		return ""
+	auto := media.download != nil
+	switch media.kind {
+	case "document":
+		auto = auto && !history && media.size <= 25*1024*1024
+	case "audio":
+		auto = auto && media.size <= 16*1024*1024
+	case "video":
+		auto = auto && !history && media.size <= 16*1024*1024
 	}
-	if media.kind == "audio" && media.size > 16*1024*1024 {
-		return ""
+	if auto {
+		go b.downloadRef(b.refFor(info, chat, full, media.download), true)
 	}
-	go b.downloadMedia(chat, id, full, media)
 	if len(media.thumb) > 0 {
 		thumb := base + "-thumb.jpg"
 		if writeFile(thumb, media.thumb) == nil {
-			return thumb
+			return thumb, token
 		}
 	}
-	return ""
+	return "", token
 }
 
-func (b *bridge) downloadMedia(chat types.JID, id, path string, media *mediaInfo) {
-	b.mediaSlot <- struct{}{}
-	defer func() { <-b.mediaSlot }()
-	ctx, cancel := context.WithTimeout(b.ctx, 2*time.Minute)
-	defer cancel()
-	data, err := b.client.Download(ctx, media.download)
-	if err != nil || writeFile(path, data) != nil {
+func (b *bridge) downloadToken(token string) {
+	ref, err := decodeRef(token)
+	if err != nil || ref.ID == "" || ref.Path == "" || !strings.HasPrefix(filepath.Clean(ref.Path), b.mediaDir) {
+		b.emit(outEvent{"type": "media_failed", "message": "Não foi possível baixar a mídia"})
 		return
 	}
-	b.emit(outEvent{"type": "media", "chat": chat.String(), "id": id, "path": path})
+	if _, err := os.Stat(ref.Path); err == nil {
+		b.emit(outEvent{"type": "media", "chat": ref.Chat, "id": ref.ID, "path": ref.Path})
+		return
+	}
+	b.downloadRef(ref, true)
+}
+
+func expiredMedia(err error) bool {
+	return errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+		errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) ||
+		errors.Is(err, whatsmeow.ErrNoURLPresent)
+}
+
+func (b *bridge) downloadRef(ref mediaRef, allowRetry bool) {
+	b.mediaSlot <- struct{}{}
+	ctx, cancel := context.WithTimeout(b.ctx, 5*time.Minute)
+	key := ref.MediaKey
+	if ref.EncSHA == nil {
+		key = nil
+	}
+	var data []byte
+	err := whatsmeow.ErrNoURLPresent
+	if strings.HasPrefix(ref.DirectPath, "/") {
+		data, err = b.client.DownloadMediaWithPath(ctx, ref.DirectPath, ref.EncSHA, ref.SHA, key, whatsmeow.MediaType(ref.Type), "", false)
+	}
+	if err == nil {
+		err = writeFile(ref.Path, data)
+	}
+	cancel()
+	<-b.mediaSlot
+	if err == nil {
+		b.emit(outEvent{"type": "media", "chat": ref.Chat, "id": ref.ID, "path": ref.Path})
+		return
+	}
+	if allowRetry && expiredMedia(err) && len(ref.MediaKey) > 0 && b.requestMediaRetry(ref) == nil {
+		return
+	}
+	b.mediaFailed(ref, "Não foi possível baixar a mídia. Abra a conversa no celular e tente de novo.")
+}
+
+func (b *bridge) mediaFailed(ref mediaRef, message string) {
+	b.emit(outEvent{"type": "media_failed", "chat": ref.Chat, "id": ref.ID, "message": message})
+}
+
+func (b *bridge) requestMediaRetry(ref mediaRef) error {
+	chat, err := types.ParseJID(ref.RawChat)
+	if err != nil {
+		return err
+	}
+	sender, _ := types.ParseJID(ref.Sender)
+	info := &types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: chat, Sender: sender, IsFromMe: ref.FromMe, IsGroup: ref.IsGroup},
+		ID:            ref.ID,
+	}
+	b.retries.Store(ref.ID, ref)
+	if err := b.client.SendMediaRetryReceipt(b.ctx, info, ref.MediaKey); err != nil {
+		b.retries.Delete(ref.ID)
+		return err
+	}
+	go func() {
+		time.Sleep(90 * time.Second)
+		if _, pending := b.retries.LoadAndDelete(ref.ID); pending {
+			b.mediaFailed(ref, "O celular não reenviou a mídia. Abra a conversa no celular e tente de novo.")
+		}
+	}()
+	return nil
+}
+
+func (b *bridge) handleMediaRetry(evt *events.MediaRetry) {
+	value, ok := b.retries.LoadAndDelete(evt.MessageID)
+	if !ok {
+		return
+	}
+	ref := value.(mediaRef)
+	notif, err := whatsmeow.DecryptMediaRetryNotification(evt, ref.MediaKey)
+	if err != nil || notif.GetResult() != waMmsRetry.MediaRetryNotification_SUCCESS || notif.GetDirectPath() == "" {
+		b.mediaFailed(ref, "A mídia não está mais disponível no celular.")
+		return
+	}
+	ref.DirectPath = notif.GetDirectPath()
+	b.downloadRef(ref, false)
 }
 
 func (b *bridge) emit(e outEvent) {
@@ -488,6 +642,7 @@ func (b *bridge) emitProfile(raw string) {
 	if jid.Server == types.GroupServer {
 		info, err := b.client.GetGroupInfo(b.ctx, jid)
 		if err != nil {
+			b.emit(outEvent{"type": "profile_failed", "jid": b.canonical(jid).String(), "message": err.Error()})
 			return
 		}
 		event["description"] = info.Topic
@@ -612,6 +767,42 @@ func messageText(m *waE2E.Message) string {
 		return "📅 " + m.GetEventMessage().GetName()
 	case m.GetGroupInviteMessage() != nil:
 		return "👥 Convite para o grupo " + m.GetGroupInviteMessage().GetGroupName()
+	case m.GetPollCreationMessageV5() != nil:
+		return "📊 " + m.GetPollCreationMessageV5().GetName()
+	case m.GetPollCreationMessageV6() != nil:
+		return "📊 " + m.GetPollCreationMessageV6().GetName()
+	case m.GetPollCreationMessageV4() != nil:
+		return messageText(m.GetPollCreationMessageV4().GetMessage())
+	case m.GetViewOnceMessageV2Extension() != nil:
+		return messageText(m.GetViewOnceMessageV2Extension().GetMessage())
+	case m.GetSpoilerMessage() != nil:
+		return messageText(m.GetSpoilerMessage().GetMessage())
+	case m.GetLottieStickerMessage() != nil:
+		return "Figurinha"
+	case m.GetInstantImageMessage() != nil:
+		return withCaption("📷 Foto", m.GetInstantImageMessage().GetCaption())
+	case m.GetPinInChatMessage() != nil:
+		if m.GetPinInChatMessage().GetType() == waE2E.PinInChatMessage_UNPIN_FOR_ALL {
+			return "📌 Desafixou uma mensagem"
+		}
+		return "📌 Fixou uma mensagem"
+	case m.GetProtocolMessage().GetType() == waE2E.ProtocolMessage_EPHEMERAL_SETTING:
+		return ephemeralText(m.GetProtocolMessage().GetEphemeralExpiration())
+	case m.GetScheduledCallCreationMessage() != nil:
+		return withCaption("📅 Chamada agendada", m.GetScheduledCallCreationMessage().GetTitle())
+	case m.GetCallLogMesssage() != nil:
+		if m.GetCallLogMesssage().GetIsVideo() {
+			return "📹 Chamada de vídeo"
+		}
+		return "📞 Chamada de voz"
+	case m.GetProductMessage() != nil:
+		return withCaption("🛍️ Produto", m.GetProductMessage().GetProduct().GetTitle())
+	case m.GetOrderMessage() != nil:
+		return withCaption("🛒 Pedido", m.GetOrderMessage().GetOrderTitle())
+	case m.GetSendPaymentMessage() != nil, m.GetRequestPaymentMessage() != nil:
+		return "💰 Pagamento. Abra no celular para ver."
+	case m.GetRequestLocationMessage() != nil:
+		return "📍 Pedido de localização"
 	case m.GetButtonsMessage().GetContentText() != "":
 		return m.GetButtonsMessage().GetContentText()
 	case m.GetInteractiveMessage().GetBody().GetText() != "":
@@ -626,6 +817,20 @@ func messageText(m *waE2E.Message) string {
 		return m.GetTemplateButtonReplyMessage().GetSelectedDisplayText()
 	}
 	return ""
+}
+
+func ephemeralText(seconds uint32) string {
+	if seconds == 0 {
+		return "⏱️ Mensagens temporárias desativadas"
+	}
+	label := fmt.Sprintf("%d dias", seconds/86400)
+	switch {
+	case seconds < 86400:
+		label = fmt.Sprintf("%d horas", max(seconds/3600, 1))
+	case seconds == 86400:
+		label = "24 horas"
+	}
+	return "⏱️ Mensagens temporárias ativadas: " + label
 }
 
 func firstNonEmpty(values ...string) string {
@@ -769,6 +974,22 @@ func contextOf(m *waE2E.Message) *waE2E.ContextInfo {
 		return m.GetLocationMessage().GetContextInfo()
 	case m.GetContactMessage() != nil:
 		return m.GetContactMessage().GetContextInfo()
+	case m.GetPtvMessage() != nil:
+		return m.GetPtvMessage().GetContextInfo()
+	case m.GetContactsArrayMessage() != nil:
+		return m.GetContactsArrayMessage().GetContextInfo()
+	case m.GetLiveLocationMessage() != nil:
+		return m.GetLiveLocationMessage().GetContextInfo()
+	case m.GetPollCreationMessage() != nil:
+		return m.GetPollCreationMessage().GetContextInfo()
+	case m.GetPollCreationMessageV2() != nil:
+		return m.GetPollCreationMessageV2().GetContextInfo()
+	case m.GetPollCreationMessageV3() != nil:
+		return m.GetPollCreationMessageV3().GetContextInfo()
+	case m.GetEventMessage() != nil:
+		return m.GetEventMessage().GetContextInfo()
+	case m.GetGroupInviteMessage() != nil:
+		return m.GetGroupInviteMessage().GetContextInfo()
 	case m.GetDocumentWithCaptionMessage() != nil:
 		return contextOf(m.GetDocumentWithCaptionMessage().GetMessage())
 	case m.GetEphemeralMessage() != nil:
@@ -871,23 +1092,56 @@ func (b *bridge) emitInfo(info types.MessageInfo, text string, history bool, med
 		}
 	}
 	b.addQuote(out, chat, msg)
+	if mentions := b.mentionsOf(msg); len(mentions) > 0 {
+		out["mentions"] = mentions
+	}
 	if media != nil && media.kind == "view_once" {
 		out["media"] = media.kind
 	} else if media != nil {
 		out["media"] = media.kind
 		out["caption"] = media.caption
-		out["path"] = b.prepareMedia(chat, info.ID, media, history)
+		path, token := b.prepareMedia(info, chat, media, history)
+		out["path"] = path
+		if token != "" {
+			out["download"] = token
+		}
 		if media.kind == "document" {
 			out["fileName"] = media.fileName
+		}
+		if media.kind == "document" || media.kind == "video" || media.kind == "audio" {
 			out["fileSize"] = media.size
 		}
-		if media.kind == "audio" {
+		if media.kind == "audio" || media.kind == "video" {
 			out["seconds"] = media.seconds
+		}
+		if media.kind == "audio" {
 			out["waveform"] = media.waveform
 			out["ptt"] = media.ptt
 		}
 	}
 	b.emit(out)
+}
+
+func (b *bridge) mentionsOf(msg *waE2E.Message) map[string]string {
+	jids := contextOf(msg).GetMentionedJID()
+	if len(jids) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for _, raw := range jids {
+		jid, err := types.ParseJID(raw)
+		if err != nil || jid.User == "" {
+			continue
+		}
+		member := b.canonical(jid)
+		name := "Você"
+		if member.User != b.selfUser && jid.User != b.client.Store.LID.User {
+			name = strings.TrimPrefix(b.memberName(member, ""), "~")
+		}
+		out[jid.User] = name
+		out[member.User] = name
+	}
+	return out
 }
 
 func (b *bridge) handle(raw any) {
@@ -930,6 +1184,8 @@ func (b *bridge) handle(raw any) {
 				b.emit(outEvent{"type": "unread", "chat": chat.String(), "count": conv.GetUnreadCount()})
 			}
 		}
+	case *events.MediaRetry:
+		go b.handleMediaRetry(evt)
 	case *events.Receipt:
 		status := ""
 		switch evt.Type {
@@ -937,8 +1193,14 @@ func (b *bridge) handle(raw any) {
 			status = "delivered"
 		case types.ReceiptTypeRead, types.ReceiptTypeReadSelf:
 			status = "read"
+		case types.ReceiptTypePlayed:
+			status = "played"
+		case types.ReceiptTypePlayedSelf:
+			status = "read"
 		}
-		if status != "" {
+		if status != "" && evt.IsGroup && !evt.IsFromMe && evt.Type != types.ReceiptTypeReadSelf {
+			go b.groupReceipt(evt, status)
+		} else if status != "" {
 			out := outEvent{"type": "receipt", "chat": b.canonical(evt.Chat).String(), "ids": evt.MessageIDs, "status": status}
 			if status == "read" && (evt.IsFromMe || evt.Type == types.ReceiptTypeReadSelf) {
 				out["own"] = true
@@ -1006,6 +1268,79 @@ func (b *bridge) handle(raw any) {
 	}
 }
 
+type receiptTally struct {
+	delivered map[string]bool
+	read      map[string]bool
+	played    map[string]bool
+}
+
+func (b *bridge) groupSize(chat types.JID) int {
+	type cached struct {
+		size int
+		at   time.Time
+	}
+	if value, ok := b.groupSizes.Load(chat.String()); ok {
+		if c := value.(cached); time.Since(c.at) < 10*time.Minute {
+			return c.size
+		}
+	}
+	info, err := b.client.GetGroupInfo(b.ctx, chat)
+	if err != nil {
+		return 0
+	}
+	size := max(len(info.Participants)-1, 1)
+	b.groupSizes.Store(chat.String(), cached{size: size, at: time.Now()})
+	return size
+}
+
+func (b *bridge) groupReceipt(evt *events.Receipt, status string) {
+	chat := b.canonical(evt.Chat).String()
+	size := b.groupSize(evt.Chat)
+	if size <= 0 {
+		b.emit(outEvent{"type": "receipt", "chat": chat, "ids": evt.MessageIDs, "status": status})
+		return
+	}
+	reader := b.canonical(evt.Sender).User
+	byStatus := map[string][]string{}
+	b.tallyMu.Lock()
+	if b.tally == nil {
+		b.tally = map[string]*receiptTally{}
+	}
+	for _, id := range evt.MessageIDs {
+		t := b.tally[id]
+		if t == nil {
+			t = &receiptTally{delivered: map[string]bool{}, read: map[string]bool{}, played: map[string]bool{}}
+			b.tally[id] = t
+			b.tallyOrder = append(b.tallyOrder, id)
+		}
+		t.delivered[reader] = true
+		if status == "read" || status == "played" {
+			t.read[reader] = true
+		}
+		if status == "played" {
+			t.played[reader] = true
+		}
+		switch {
+		case len(t.played) >= size:
+			byStatus["played"] = append(byStatus["played"], id)
+		case len(t.read) >= size:
+			byStatus["read"] = append(byStatus["read"], id)
+		case len(t.delivered) >= size:
+			byStatus["delivered"] = append(byStatus["delivered"], id)
+		}
+	}
+	if over := len(b.tallyOrder) - 5000; over > 0 {
+		for _, id := range b.tallyOrder[:over] {
+			delete(b.tally, id)
+		}
+		b.tallyOrder = append([]string(nil), b.tallyOrder[over:]...)
+	}
+	b.tallyMu.Unlock()
+	for state, ids := range byStatus {
+		b.emit(outEvent{"type": "receipt", "chat": chat, "ids": ids, "status": state})
+	}
+}
+
 func (b *bridge) emitPrivacy(settings types.PrivacySettings) {
 	if settings.ReadReceipts == "" {
 		return
@@ -1029,7 +1364,14 @@ func (b *bridge) send(cmd command) {
 		return
 	}
 	msg := &waE2E.Message{Conversation: proto.String(cmd.Text)}
-	if ctx := b.replyContext(jid, cmd); ctx != nil {
+	ctx := b.replyContext(jid, cmd)
+	if len(cmd.Mentions) > 0 {
+		if ctx == nil {
+			ctx = &waE2E.ContextInfo{}
+		}
+		ctx.MentionedJID = cmd.Mentions
+	}
+	if ctx != nil {
 		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(cmd.Text), ContextInfo: ctx}}
 	}
 	resp, err := b.client.SendMessage(b.ctx, jid, msg)
@@ -1199,7 +1541,11 @@ func (b *bridge) sendMedia(cmd command) {
 		return
 	}
 	out := outEvent{"type": "sent", "tempId": cmd.TempID, "id": resp.ID, "chat": cmd.Chat, "timestamp": resp.Timestamp.Unix()}
-	if ext := map[string]string{"image": ".jpg", "sticker": ".webp", "voice": ".ogg"}[cmd.Kind]; ext != "" {
+	ext := map[string]string{"image": ".jpg", "sticker": ".webp", "voice": ".ogg", "video": ".mp4"}[cmd.Kind]
+	if cmd.Kind == "audio" {
+		ext = strings.ToLower(filepath.Ext(cmd.Path))
+	}
+	if ext != "" {
 		saved := filepath.Join(b.mediaDir, safeName(cmd.Chat, resp.ID)+ext)
 		if writeFile(saved, data) == nil {
 			out["path"] = saved
@@ -1260,6 +1606,22 @@ func (b *bridge) markRead(cmd command) {
 	}
 	if err := b.client.MarkRead(b.ctx, cmd.IDs, time.Now(), chat, sender); err != nil {
 		b.fail("mark_read", err)
+	}
+}
+
+func (b *bridge) markPlayed(cmd command) {
+	chat, err := types.ParseJID(cmd.Chat)
+	if err != nil || len(cmd.IDs) == 0 {
+		return
+	}
+	sender := chat
+	if cmd.Sender != "" {
+		if s, err := types.ParseJID(cmd.Sender); err == nil {
+			sender = s
+		}
+	}
+	if err := b.client.MarkRead(b.ctx, cmd.IDs, time.Now(), chat, sender, types.ReceiptTypePlayed); err != nil {
+		b.fail("played", err)
 	}
 }
 
@@ -1365,6 +1727,10 @@ func (b *bridge) dispatch(cmd command) {
 		go b.sendMedia(cmd)
 	case "mark_read":
 		go b.markRead(cmd)
+	case "played":
+		go b.markPlayed(cmd)
+	case "download":
+		go b.downloadToken(cmd.Text)
 	case "delete":
 		go b.deleteChat(cmd)
 	case "contacts":

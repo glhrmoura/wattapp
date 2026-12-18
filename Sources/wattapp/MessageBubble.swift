@@ -27,6 +27,7 @@ struct MessageBubble: View {
     let isFirstInGroup: Bool
     var isLastInGroup = false
     var onOpenMedia: () -> Void = {}
+    var onDownload: () -> Void = {}
     var quote: QuoteDisplay?
     var onQuoteTap: () -> Void = {}
     var actions: MessageActions?
@@ -51,6 +52,10 @@ struct MessageBubble: View {
     }
 
     private var isDocument: Bool { message.mediaKind == "document" && !(message.revoked ?? false) }
+    private var isVideo: Bool { message.mediaKind == "video" && !(message.revoked ?? false) }
+    private var isPendingImage: Bool { message.mediaKind == "image" && image == nil && message.canDownload }
+    private var isVisual: Bool { image != nil || isVideo || isPendingImage }
+    private var isFramed: Bool { isVisual || isDocument }
 
     private var isSticker: Bool { message.mediaKind == "sticker" && image != nil }
     private var showActions: Bool { actions != nil && (hovering || showReactions || menuOpen) }
@@ -252,21 +257,21 @@ struct MessageBubble: View {
             if let quote {
                 QuoteStack(spacing: 6) {
                     quoteView(quote)
-                        .padding(.horizontal, image == nil && !isDocument ? -9 : 0)
-                        .padding(.top, image == nil && !isDocument ? -4 : 0)
+                        .padding(.horizontal, !isFramed ? -9 : 0)
+                        .padding(.top, !isFramed ? -4 : 0)
                     bubbleContent
                 }
             } else {
                 bubbleContent
             }
         }
-        .padding(.horizontal, image == nil && !isDocument ? 14 : 5)
-        .padding(.top, image == nil && !isDocument ? 9 : 5)
-        .padding(.bottom, (image == nil && !isDocument) || message.caption != nil ? 9 : 5)
+        .padding(.horizontal, !isFramed ? 14 : 5)
+        .padding(.top, !isFramed ? 9 : 5)
+        .padding(.bottom, !isFramed || message.caption != nil ? 9 : 5)
         .overlay(alignment: .bottomTrailing) {
             if timestampInCorner {
                 timestamp
-                    .padding(.trailing, image == nil ? 14 : 11)
+                    .padding(.trailing, isVisual ? 11 : 14)
                     .padding(.bottom, 6)
             }
         }
@@ -295,6 +300,9 @@ struct MessageBubble: View {
                 if let caption = message.caption { textBody(caption) }
             } else if message.revoked ?? false {
                 revokedBody
+            } else if isVideo || isPendingImage {
+                visualMediaBody
+                if let caption = message.caption { textBody(caption) }
             } else if message.mediaKind == "audio" {
                 VoiceMessageBody(message: message, timestamp: AnyView(timestamp))
             } else if message.mediaKind == "document" {
@@ -308,7 +316,7 @@ struct MessageBubble: View {
                         .padding(.top, -3)
                         .padding(.bottom, 2)
                 }
-                textBody(message.text, fill: linkPreview != nil || quote != nil)
+                textBody(message.displayText, fill: linkPreview != nil || quote != nil)
             }
         }
     }
@@ -319,8 +327,71 @@ struct MessageBubble: View {
             Text(sender)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Palette.avatar(sender.unicodeScalars.reduce(0) { $0 + Int($1.value) }))
-                .padding(.horizontal, image == nil ? 0 : 6)
+                .padding(.horizontal, isVisual ? 6 : 0)
         }
+    }
+
+    private var visualMediaBody: some View {
+        let local = message.hasLocalMedia
+        let downloading = message.downloading ?? false
+        return ZStack {
+            Group {
+                if isVideo {
+                    VideoThumbnail(path: message.mediaPath)
+                } else if let path = message.mediaPath, let thumb = ImageCache.shared.image(at: path) {
+                    Image(nsImage: thumb).resizable().scaledToFill().blur(radius: 6)
+                } else {
+                    Color.black.opacity(0.35)
+                }
+            }
+            .frame(width: 280, height: 200)
+            .clipped()
+            if local {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(.white)
+                    .frame(width: 52, height: 52)
+                    .background(Circle().fill(Color.black.opacity(0.5)))
+            } else if message.canDownload {
+                MediaDownloadBadge(downloading: downloading, size: 52)
+            } else {
+                Text("Abra no celular para ver")
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Color.black.opacity(0.5)))
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if isVideo, let seconds = message.duration, seconds > 0 {
+                HStack(spacing: 4) {
+                    Image(systemName: "video.fill")
+                    Text(formatDuration(Double(seconds)))
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.6), radius: 2)
+                .padding(8)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if message.caption == nil {
+                timestamp
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(.black.opacity(0.45)))
+                    .environment(\.colorScheme, .dark)
+                    .padding(6)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if local, isVideo { onOpenMedia() } else if message.canDownload { onDownload() }
+        }
+        .pointerStyle(local || message.canDownload ? .link : nil)
+        .help(local ? "Reproduzir" : (downloading ? "Baixando…" : (message.canDownload ? "Baixar" : "")))
     }
 
     private var viewOnceBody: some View {
@@ -350,12 +421,18 @@ struct MessageBubble: View {
         let details = [message.fileSize.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }, ext.isEmpty ? nil : ext]
             .compactMap { $0 }
             .joined(separator: " • ")
-        let available = message.mediaPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let available = message.hasLocalMedia
+        let downloading = message.downloading ?? false
         return VStack(alignment: .trailing, spacing: 4) {
             HStack(spacing: 12) {
                 Image(nsImage: NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data))
                     .resizable()
                     .frame(width: 26, height: 32)
+                    .overlay {
+                        if !available && message.canDownload {
+                            MediaDownloadBadge(downloading: downloading, size: 22)
+                        }
+                    }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(documentName)
                         .font(.system(size: 15, weight: .medium))
@@ -375,10 +452,14 @@ struct MessageBubble: View {
             .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Color.black.opacity(scheme == .dark ? 0.18 : 0.06)))
             .contentShape(Rectangle())
             .onTapGesture {
-                if available, let path = message.mediaPath { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                if available, let path = message.mediaPath {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                } else if message.canDownload {
+                    onDownload()
+                }
             }
-            .pointerStyle(available ? .link : nil)
-            .help(available ? "Abrir" : "Abra no celular para baixar")
+            .pointerStyle(available || message.canDownload ? .link : nil)
+            .help(available ? "Abrir" : (downloading ? "Baixando…" : (message.canDownload ? "Baixar" : "Abra no celular para baixar")))
             if let caption = message.caption {
                 textBody(caption)
                     .padding(.horizontal, 9)
@@ -414,7 +495,7 @@ struct MessageBubble: View {
         if image != nil { return message.caption != nil }
         if message.revoked ?? false { return false }
         if message.mediaKind == "audio" { return false }
-        if message.mediaKind == "document" { return message.caption != nil }
+        if message.mediaKind == "document" || isVideo || isPendingImage { return message.caption != nil }
         return !message.isViewOnce
     }
 
@@ -423,7 +504,7 @@ struct MessageBubble: View {
         let short = expanded ? nil : RichText.truncated(text)
         let shown = short ?? text
         return ZStack(alignment: .bottomTrailing) {
-            if let rich = RichText.build(shown, trailing: padding, more: short != nil) {
+            if let rich = RichText.build(shown, trailing: padding, more: short != nil, highlights: mentionHighlights) {
                 LinkText(content: rich) {
                     bubbleWillExpand()
                     DispatchQueue.main.async {
@@ -438,7 +519,11 @@ struct MessageBubble: View {
                     .frame(maxWidth: fill ? .infinity : nil, alignment: .leading)
             }
         }
-        .padding(.horizontal, image == nil ? 0 : 6)
+        .padding(.horizontal, isVisual ? 6 : 0)
+    }
+
+    private var mentionHighlights: [String] {
+        Array(Set((message.mentions ?? [:]).values)).map { "@" + $0 }
     }
 
     private var isEdited: Bool { (message.edited ?? false) && !(message.revoked ?? false) }

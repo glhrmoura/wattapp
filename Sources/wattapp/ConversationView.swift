@@ -24,6 +24,7 @@ struct ConversationView: View {
     @State private var pasteMonitor = PasteMonitor()
     @State private var savedDraft = ""
     @State private var showProfile = false
+    @State private var mentionPicks: [String: String] = [:]
 
     private var chat: Chat? { store.chat(chatID) }
 
@@ -132,6 +133,7 @@ struct ConversationView: View {
             .onAppear {
                 text = chat.draft
                 startPasteMonitor()
+                if chat.isGroup && store.profiles[chatID] == nil { store.requestProfile(chatID) }
             }
             .task {
                 await Task.yield()
@@ -249,6 +251,12 @@ struct ConversationView: View {
                 .padding(.leading, 46)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+            if !mentionSuggestions.isEmpty {
+                MentionSuggestions(members: mentionSuggestions, avatar: { store.avatarPath(for: $0.id) }, onPick: pickMention)
+                    .padding(.leading, 46)
+                    .padding(.trailing, 46)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
             composerRow
         }
         .animation(.easeOut(duration: 0.15), value: store.replyTo[chatID]?.id)
@@ -317,7 +325,16 @@ struct ConversationView: View {
                 }
                 .onKeyPress(.return, phases: .down) { press in
                     if press.modifiers.contains(.shift) { return .ignored }
+                    if let first = mentionSuggestions.first {
+                        pickMention(first)
+                        return .handled
+                    }
                     send()
+                    return .handled
+                }
+                .onKeyPress(.tab) {
+                    guard let first = mentionSuggestions.first else { return .ignored }
+                    pickMention(first)
                     return .handled
                 }
             Button {
@@ -412,8 +429,41 @@ struct ConversationView: View {
             composerFocused = true
             return
         }
-        store.send(text, to: chatID)
+        store.send(text, to: chatID, mentions: mentionPicks)
         text = ""
+        mentionPicks = [:]
+    }
+
+    private var mentionQuery: (range: Range<String.Index>, query: String)? {
+        guard chat?.isGroup == true, let at = text.lastIndex(of: "@") else { return nil }
+        if at > text.startIndex, !text[text.index(before: at)].isWhitespace { return nil }
+        let query = String(text[text.index(after: at)...])
+        guard !query.contains(where: \.isNewline), query.count <= 30 else { return nil }
+        if mentionPicks["@" + query.trimmingCharacters(in: .whitespaces)] != nil { return nil }
+        if query.contains(" "), !mentionMembers.contains(where: { $0.label.lowercased().hasPrefix(query.lowercased()) }) { return nil }
+        return (at..<text.endIndex, query)
+    }
+
+    private var mentionMembers: [MentionMember] {
+        (store.profiles[chatID]?.participants ?? [])
+            .filter { !$0.isSelf }
+            .map { MentionMember(id: $0.id, label: $0.name.hasPrefix("~") ? String($0.name.dropFirst()) : $0.name) }
+    }
+
+    private var mentionSuggestions: [MentionMember] {
+        guard let query = mentionQuery?.query.lowercased() else { return [] }
+        let members = mentionMembers
+        guard !query.isEmpty else { return Array(members.prefix(6)) }
+        return Array(members.filter { member in
+            member.label.lowercased().contains(query) || member.id.hasPrefix(query)
+        }.prefix(6))
+    }
+
+    private func pickMention(_ member: MentionMember) {
+        guard let range = mentionQuery?.range else { return }
+        let label = "@" + member.label
+        text.replaceSubrange(range, with: label + " ")
+        mentionPicks[label] = member.id
     }
 
     private func messageRow(_ message: Message, previous: Message?, next: Message?, chat: Chat, proxy: ScrollViewProxy) -> some View {
@@ -429,6 +479,7 @@ struct ConversationView: View {
                 isFirstInGroup: previous.map { breaksGroup($0, message, isGroup: isGroup) } ?? true,
                 isLastInGroup: next.map { breaksGroup(message, $0, isGroup: isGroup) } ?? true,
                 onOpenMedia: { if !selecting { store.openMedia(message.id, in: chatID) } },
+                onDownload: { store.download(message.id, in: chatID) },
                 quote: message.quoted.map { quoteDisplay(for: $0, in: chat) },
                 onQuoteTap: { if let id = message.quoted?.id { jump(to: id, proxy: proxy) } },
                 actions: selecting ? nil : actions(for: message)

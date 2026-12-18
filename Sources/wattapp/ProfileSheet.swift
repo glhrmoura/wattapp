@@ -323,12 +323,28 @@ struct ProfileSheet: View {
         }
     }
 
+    @ViewBuilder
     private var loading: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text("Carregando…")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+        if let error = store.profileErrors[chatID] {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+                Text(error)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                Button("Tentar de novo") { store.requestProfile(chatID) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Palette.accent)
+                    .pointerStyle(.link)
+            }
+        } else {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Carregando…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 

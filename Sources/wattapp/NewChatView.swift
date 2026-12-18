@@ -63,10 +63,17 @@ struct NewChatView: View {
                             contactRow(contact)
                         }
                     }
-                    if store.contacts.isEmpty {
+                    if store.contacts.isEmpty && !store.contactsLoaded {
                         ProgressView()
                             .controlSize(.small)
                             .frame(maxWidth: .infinity)
+                            .padding(.top, 30)
+                    } else if store.contacts.isEmpty && typedNumber == nil {
+                        Text("Nenhum contato salvo. Digite um número para começar uma conversa.")
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 20)
                             .padding(.top, 30)
                     } else if filtered.isEmpty && typedNumber == nil {
                         Text("Nenhum contato encontrado")

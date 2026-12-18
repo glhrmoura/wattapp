@@ -26,7 +26,7 @@ struct Attachment: Identifiable, Hashable, Sendable {
     static func media(_ url: URL) -> Attachment {
         let type = UTType(filenameExtension: url.pathExtension)
         if type?.conforms(to: .image) == true { return Attachment(url: url, kind: .image) }
-        if ["mp4", "m4v"].contains(url.pathExtension.lowercased()) { return Attachment(url: url, kind: .video) }
+        if type?.conforms(to: .movie) == true { return Attachment(url: url, kind: .video) }
         return Attachment(url: url, kind: .document)
     }
 
@@ -71,7 +71,14 @@ struct Attachment: Identifiable, Hashable, Sendable {
         case .sticker:
             break
         case .video:
-            let asset = AVURLAsset(url: url)
+            var source = url
+            if !["mp4", "m4v"].contains(url.pathExtension.lowercased()) {
+                guard let converted = await Self.mp4(from: url, directory: directory) else { return nil }
+                source = converted
+                command["path"] = converted.path
+                command["fileName"] = url.deletingPathExtension().lastPathComponent + ".mp4"
+            }
+            let asset = AVURLAsset(url: source)
             if let duration = try? await asset.load(.duration) { command["seconds"] = Int(duration.seconds.rounded()) }
             if let track = try? await asset.loadTracks(withMediaType: .video).first,
                let size = try? await track.load(.naturalSize),
@@ -97,6 +104,19 @@ struct Attachment: Identifiable, Hashable, Sendable {
             break
         }
         return command
+    }
+
+    private static func mp4(from url: URL, directory: URL) async -> URL? {
+        let asset = AVURLAsset(url: url)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let output = directory.appendingPathComponent(UUID().uuidString + ".mp4")
+        for preset in [AVAssetExportPreset1280x720, AVAssetExportPresetHighestQuality, AVAssetExportPresetPassthrough] {
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset) else { continue }
+            try? FileManager.default.removeItem(at: output)
+            session.shouldOptimizeForNetworkUse = true
+            if (try? await session.export(to: output, as: .mp4)) != nil { return output }
+        }
+        return nil
     }
 
     private static func render(_ source: CGImageSource, maxPixel: Int) -> CGImage? {

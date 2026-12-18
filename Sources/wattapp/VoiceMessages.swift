@@ -547,7 +547,9 @@ struct VoiceMessageBody: View {
     @State private var player = VoicePlayer.shared
 
     private var isCurrent: Bool { player.currentID == message.id }
-    private var available: Bool { message.mediaPath.map { FileManager.default.fileExists(atPath: $0) } ?? false }
+    private var available: Bool { message.hasLocalMedia }
+    private var downloading: Bool { message.downloading ?? false }
+    private var chatID: String? { store.selectedChatID }
     private var values: [Float] { (message.waveform ?? []).map { Float($0) / 100 } }
 
     private var avatarPath: String? {
@@ -560,17 +562,32 @@ struct VoiceMessageBody: View {
         HStack(alignment: .center, spacing: 12) {
             if message.isOutgoing { avatar }
             Button {
-                if let path = message.mediaPath, available { player.toggle(id: message.id, path: path) }
+                if let path = message.mediaPath, available {
+                    player.toggle(id: message.id, path: path)
+                    if let chatID { store.markPlayed(message.id, in: chatID) }
+                } else if message.canDownload, let chatID {
+                    store.download(message.id, in: chatID)
+                }
             } label: {
-                Image(systemName: isCurrent && player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 24))
-                    .foregroundStyle(available ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.4))
-                    .frame(width: 30, height: 34)
-                    .contentShape(Rectangle())
+                Group {
+                    if available {
+                        Image(systemName: isCurrent && player.isPlaying ? "pause.fill" : "play.fill")
+                    } else if downloading {
+                        ProgressView().controlSize(.small)
+                    } else if message.canDownload {
+                        Image(systemName: "arrow.down.circle")
+                    } else {
+                        Image(systemName: "play.fill")
+                    }
+                }
+                .font(.system(size: 24))
+                .foregroundStyle(available || message.canDownload ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.4))
+                .frame(width: 30, height: 34)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .pointerStyle(available ? .link : nil)
-            .help(available ? "" : "Áudio indisponível neste Mac")
+            .pointerStyle(available || message.canDownload ? .link : nil)
+            .help(available ? "" : (downloading ? "Baixando…" : (message.canDownload ? "Baixar áudio" : "Áudio indisponível neste Mac")))
             .padding(.leading, 6)
             VStack(alignment: .leading, spacing: 3) {
                 WaveformBars(
@@ -620,16 +637,27 @@ struct VoiceMessageBody: View {
             }
             .buttonStyle(.plain)
             .pointerStyle(.link)
+        } else if !message.isVoiceNote {
+            Image(systemName: "headphones")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 46, height: 46)
+                .background(Circle().fill(Color(red: 0.96, green: 0.55, blue: 0.2)))
         } else {
             AvatarView(name: message.senderName ?? "", colorIndex: (message.senderJID ?? "").count, size: 46, imagePath: avatarPath)
                 .overlay(alignment: message.isOutgoing ? .bottomTrailing : .bottomLeading) {
                     Image(systemName: "mic.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(message.isOutgoing ? Color.secondary : Palette.readTick)
+                        .foregroundStyle(micColor)
                         .shadow(color: .black.opacity(0.6), radius: 1.5)
                         .offset(x: message.isOutgoing ? 6 : -6, y: 1)
                 }
         }
+    }
+
+    private var micColor: Color {
+        if message.played ?? false { return Palette.readTick }
+        return message.isOutgoing ? Color.secondary : Palette.accent
     }
 }
 

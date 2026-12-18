@@ -109,3 +109,44 @@ struct QuoteStack: Layout {
         }
     }
 }
+
+struct MentionMember: Identifiable, Hashable {
+    let id: String
+    let label: String
+}
+
+struct MentionSuggestions: View {
+    let members: [MentionMember]
+    var avatar: (MentionMember) -> String?
+    var onPick: (MentionMember) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
+                if index > 0 { Divider().padding(.leading, 52) }
+                Button { onPick(member) } label: {
+                    HStack(spacing: 10) {
+                        AvatarView(name: member.label, colorIndex: member.id.unicodeScalars.reduce(0) { $0 + Int($1.value) }, size: 30, imagePath: avatar(member))
+                        Text(member.label)
+                            .font(.system(size: 13, weight: index == 0 ? .semibold : .regular))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if index == 0 {
+                            Text("↩")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .pointerStyle(.link)
+            }
+        }
+        .padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.secondary.opacity(0.2)))
+    }
+}

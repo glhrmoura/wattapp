@@ -123,6 +123,15 @@ struct ContentView: View {
                     .id(chatID)
             }
         }
+        .overlay(alignment: .top) {
+            if let notice = store.notice, !needsLogin {
+                NoticeToast(text: notice) { store.notice = nil }
+                    .padding(.top, 14)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .id(notice)
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: store.notice)
         .toolbar(store.viewerChatID == nil && store.attachmentChatID == nil ? .automatic : .hidden, for: .windowToolbar)
         .environment(\.windowSize, windowSize)
         .sheet(isPresented: Binding(
@@ -143,6 +152,43 @@ struct ContentView: View {
         .onChange(of: accentTheme, initial: true) { _, value in AccentState.shared.apply(theme: value) }
         .onReceive(NotificationCenter.default.publisher(for: .wattappNewChat)) { _ in
             if !needsLogin { store.startComposing() }
+        }
+    }
+}
+
+private struct NoticeToast: View {
+    let text: String
+    var onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundStyle(Color(red: 0.95, green: 0.36, blue: 0.36))
+            Text(text)
+                .font(.system(size: 13))
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .pointerStyle(.link)
+            .help("Fechar")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 460)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.regularMaterial))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.primary.opacity(0.08)))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+        .task {
+            try? await Task.sleep(for: .seconds(5))
+            onDismiss()
         }
     }
 }

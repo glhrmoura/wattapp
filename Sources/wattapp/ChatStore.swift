@@ -13,7 +13,12 @@ final class ChatStore {
     var searchText: String = ""
     var showArchived = false
     var connection: ConnectionState = .starting
-    var lastError: String?
+    var lastError: String? {
+        didSet { if let lastError { notice = lastError } }
+    }
+    var notice: String?
+    var profileErrors: [String: String] = [:]
+    var contactsLoaded = false
     var isComposing = false
     var showLocked = false
     var replyTo: [Chat.ID: Message] = [:]
@@ -311,14 +316,26 @@ final class ChatStore {
         ]
     }
 
-    func send(_ text: String, to id: Chat.ID) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    func send(_ text: String, to id: Chat.ID, mentions picks: [String: String] = [:]) {
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let i = indexByID[id] else { return }
         let tempID = "tmp-" + UUID().uuidString
         let quote = takeQuote(for: id)
-        chats[i].messages.append(Message(id: tempID, text: trimmed, date: .now, isOutgoing: true, status: .sending, quoted: quote))
+        var mentionedJIDs: [String] = []
+        var mentionNames: [String: String] = [:]
+        for (label, jid) in picks.sorted(by: { $0.key.count > $1.key.count }) where trimmed.contains(label) {
+            let user = String(jid.split(separator: "@").first ?? "")
+            guard !user.isEmpty else { continue }
+            trimmed = trimmed.replacingOccurrences(of: label, with: "@" + user)
+            mentionedJIDs.append(jid)
+            mentionNames[user] = String(label.dropFirst())
+        }
+        var message = Message(id: tempID, text: trimmed, date: .now, isOutgoing: true, status: .sending, quoted: quote)
+        message.mentions = mentionNames.isEmpty ? nil : mentionNames
+        chats[i].messages.append(message)
         chats[i].draft = ""
-        let command: [String: any Sendable] = ["cmd": "send", "chat": id, "text": trimmed, "tempId": tempID]
+        var command: [String: any Sendable] = ["cmd": "send", "chat": id, "text": trimmed, "tempId": tempID]
+        if !mentionedJIDs.isEmpty { command["mentions"] = mentionedJIDs }
         bridge?.send(command.merging(Self.quoteFields(quote)) { $1 })
         scheduleSave()
     }
@@ -339,8 +356,8 @@ final class ChatStore {
             case .image: "image"
             case .sticker: "sticker"
             case .document: "document"
-            case .voice: "audio"
-            default: nil
+            case .voice, .audio: "audio"
+            case .video: "video"
             }
             chats[i].messages.append(Message(
                 id: tempID,
@@ -355,7 +372,8 @@ final class ChatStore {
                 fileSize: item.kind == .document ? item.byteCount : nil,
                 duration: item.seconds,
                 waveform: item.waveform,
-                quoted: quote
+                quoted: quote,
+                isVoice: localKind == "audio" ? item.kind == .voice : nil
             ))
             Task.detached { [weak self] in
                 if let command = await item.command(chat: id, tempID: tempID, caption: text, directory: directory) {
@@ -416,7 +434,29 @@ final class ChatStore {
     }
 
     func requestProfile(_ id: Chat.ID) {
+        profileErrors[id] = nil
         bridge?.send(["cmd": "profile", "chat": id])
+    }
+
+    func download(_ messageID: Message.ID, in chatID: Chat.ID) {
+        guard let message = chat(chatID)?.messages.first(where: { $0.id == messageID }),
+              let token = message.downloadToken, !(message.downloading ?? false) else { return }
+        guard isConnected else {
+            lastError = "Sem conexão. Tente baixar de novo quando reconectar."
+            return
+        }
+        updateMessage(chat: chatID, id: messageID) { $0.downloading = true }
+        bridge?.send(["cmd": "download", "text": token])
+    }
+
+    func markPlayed(_ messageID: Message.ID, in chatID: Chat.ID) {
+        guard let chat = chat(chatID), let message = chat.messages.first(where: { $0.id == messageID }),
+              !message.isOutgoing, message.isVoiceNote, !(message.played ?? false) else { return }
+        updateMessage(chat: chatID, id: messageID) { $0.played = true }
+        var command: [String: Any] = ["cmd": "played", "chat": chatID, "ids": [messageID]]
+        if chat.isGroup, let sender = message.senderJID { command["sender"] = sender }
+        bridge?.send(command)
+        scheduleSave()
     }
 
     func requestContactAvatar(_ jid: String) {
@@ -553,6 +593,28 @@ final class ChatStore {
         scheduleSave()
     }
 
+    private static func friendlyError(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        guard let colon = raw.firstIndex(of: ":") else { return raw }
+        let context = String(raw[..<colon])
+        let labels: [String: String] = [
+            "react": "Não foi possível enviar a reação",
+            "revoke": "Não foi possível apagar a mensagem para todos",
+            "delete": "Não foi possível apagar a conversa no WhatsApp",
+            "archive": "Não foi possível arquivar a conversa",
+            "pin": "Não foi possível fixar a conversa",
+            "mute": "Não foi possível alterar o silêncio da conversa",
+            "read": "Não foi possível marcar a conversa",
+            "block": "Não foi possível alterar o bloqueio",
+            "contacts": "Não foi possível carregar os contatos",
+            "connect": "Não foi possível conectar ao WhatsApp",
+            "logout": "Não foi possível desconectar a conta",
+            "pair": "Não foi possível parear o aparelho"
+        ]
+        if ["mark_read", "played"].contains(context) { return nil }
+        return labels[context] ?? raw
+    }
+
     private static func isHidden(_ jid: String) -> Bool {
         jid.hasSuffix("@newsletter") || jid.hasSuffix("@broadcast")
     }
@@ -657,7 +719,7 @@ final class ChatStore {
             case "logged_out":
                 handleLoggedOut()
             case "error":
-                lastError = event.message
+                if let message = Self.friendlyError(event.message) { lastError = message }
             case "chat":
                 guard let jid = event.jid, !Self.isHidden(jid) else { continue }
                 if indexByID[jid] == nil && deletedIDs.contains(jid) { continue }
@@ -747,8 +809,18 @@ final class ChatStore {
                     chats[i].blocked = blocked.contains(chats[i].id)
                 }
             case "media":
-                updateMessage(chat: event.chat, id: event.id) { $0.mediaPath = event.path }
+                updateMessage(chat: event.chat, id: event.id) {
+                    $0.mediaPath = event.path
+                    $0.downloading = nil
+                }
+            case "media_failed":
+                updateMessage(chat: event.chat, id: event.id) { $0.downloading = nil }
+                lastError = event.message ?? "Não foi possível baixar a mídia"
+            case "profile_failed":
+                guard let jid = event.jid else { continue }
+                profileErrors[jid] = "Não foi possível carregar os dados do grupo."
             case "contacts":
+                contactsLoaded = true
                 contacts = (event.contacts ?? [])
                     .map { Contact(id: $0.jid, name: $0.name) }
                     .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -775,7 +847,7 @@ final class ChatStore {
                 updateMessage(chat: event.chat, id: event.tempId) {
                     $0.id = event.id ?? $0.id
                     $0.status = max($0.status, .sent)
-                    if let path = event.path, !path.isEmpty, ["image", "sticker", "audio"].contains($0.mediaKind ?? "") { $0.mediaPath = path }
+                    if let path = event.path, !path.isEmpty, ["image", "sticker", "audio", "video"].contains($0.mediaKind ?? "") { $0.mediaPath = path }
                 }
             case "send_failed":
                 updateAnyChat(messageID: event.tempId) { $0.status = .failed }
@@ -787,9 +859,10 @@ final class ChatStore {
                     applyOwnRead(at: i, ids: set, timestamp: event.timestamp)
                     continue
                 }
-                let status: DeliveryStatus = event.status == "read" ? .read : .delivered
+                let status: DeliveryStatus = event.status == "delivered" ? .delivered : .read
                 for m in chats[i].messages.indices where set.contains(chats[i].messages[m].id) && chats[i].messages[m].isOutgoing {
                     chats[i].messages[m].status = max(chats[i].messages[m].status, status)
+                    if event.status == "played" { chats[i].messages[m].played = true }
                 }
             default:
                 break
@@ -821,6 +894,9 @@ final class ChatStore {
         let replacesPlaceholder = existing.map { (chats[i].messages[$0].waiting ?? false) && !(event.waiting ?? false) } ?? false
         if let m = existing, !replacesPlaceholder {
             if fromMe, let reported { chats[i].messages[m].status = max(chats[i].messages[m].status, reported) }
+            if chats[i].messages[m].downloadToken == nil, let token = event.download { chats[i].messages[m].downloadToken = token }
+            if chats[i].messages[m].mentions == nil, let mentions = event.mentions { chats[i].messages[m].mentions = mentions }
+            if chats[i].messages[m].isVoice == nil, event.media == "audio", let ptt = event.ptt { chats[i].messages[m].isVoice = ptt }
             return nil
         }
         let message = Message(
@@ -857,7 +933,10 @@ final class ChatStore {
                     thumbnail: event.quotedThumb.flatMap { Data(base64Encoded: $0) }
                 )
             },
-            waiting: event.waiting
+            waiting: event.waiting,
+            isVoice: event.media == "audio" ? (event.ptt ?? true) : nil,
+            downloadToken: event.download,
+            mentions: event.mentions
         )
         if let m = existing {
             chats[i].messages[m] = message
@@ -1009,8 +1088,13 @@ final class ChatStore {
     }
 
     private func loadCache() {
-        guard let data = try? Data(contentsOf: cacheURL),
-              let decoded = try? JSONDecoder().decode([Chat].self, from: data) else { return }
+        guard let data = try? Data(contentsOf: cacheURL) else { return }
+        guard let decoded = try? JSONDecoder().decode([Chat].self, from: data) else {
+            let stamp = Int(Date.now.timeIntervalSince1970)
+            let backup = baseURL.appendingPathComponent("wa-chats.unreadable-\(stamp).json")
+            try? FileManager.default.copyItem(at: cacheURL, to: backup)
+            return
+        }
         chats = decoded.filter { chat in
             !Self.isHidden(chat.id) && !(chat.messages.isEmpty && chat.title == chat.id && !chat.isLocked)
         }
@@ -1029,6 +1113,7 @@ final class ChatStore {
             chats[i].avatarPath = relocate(chats[i].avatarPath, into: "avatars")
             for m in chats[i].messages.indices {
                 chats[i].messages[m].mediaPath = relocate(chats[i].messages[m].mediaPath, into: "media")
+                chats[i].messages[m].downloading = nil
             }
         }
     }

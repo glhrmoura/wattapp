@@ -40,7 +40,7 @@ enum RichText {
         return result
     }
 
-    static func build(_ text: String, trailing: String, more: Bool) -> NSAttributedString? {
+    static func build(_ text: String, trailing: String, more: Bool, highlights: [String] = []) -> NSAttributedString? {
         let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
         let result = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
         var changed = false
@@ -48,6 +48,21 @@ enum RichText {
         changed = apply("*", to: result) { convert(result, $0, .boldFontMask) } || changed
         changed = apply("_", to: result) { convert(result, $0, .italicFontMask) } || changed
         changed = apply("~", to: result) { result.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: $0) } || changed
+        for highlight in highlights where !highlight.isEmpty {
+            let source = result.string as NSString
+            var search = NSRange(location: 0, length: source.length)
+            while true {
+                let found = source.range(of: highlight, options: [], range: search)
+                guard found.location != NSNotFound else { break }
+                result.addAttributes([
+                    .foregroundColor: Palette.linkNS,
+                    .font: NSFont.systemFont(ofSize: font.pointSize, weight: .medium)
+                ], range: found)
+                changed = true
+                let next = found.location + found.length
+                search = NSRange(location: next, length: source.length - next)
+            }
+        }
         for (range, url) in links(in: result.string) {
             result.addAttributes([
                 .link: url,
