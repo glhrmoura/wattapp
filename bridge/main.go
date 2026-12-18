@@ -74,6 +74,9 @@ type command struct {
 	Lat          float64  `json:"lat"`
 	Lng          float64  `json:"lng"`
 	Expiration   uint32   `json:"expiration"`
+	Argb         uint32   `json:"argb"`
+	ServerID     int      `json:"serverId"`
+	ServerIDs    []int    `json:"serverIds"`
 }
 
 type bridge struct {
@@ -548,6 +551,12 @@ func (b *bridge) resolveName(jid types.JID, hint string) {
 }
 
 func (b *bridge) emitName(jid types.JID, hint string) {
+	if jid.Server == types.NewsletterServer {
+		if meta, err := b.client.GetNewsletterInfo(b.ctx, jid); err == nil {
+			b.announceChannel(meta, false)
+		}
+		return
+	}
 	isGroup := jid.Server == types.GroupServer
 	name := ""
 	if isGroup {
@@ -902,7 +911,15 @@ func withCaption(label, caption string) string {
 }
 
 func (b *bridge) emitMessage(evt *events.Message, history bool, status ...string) {
+	if evt.Info.Chat == types.StatusBroadcastJID {
+		b.emitStatus(evt, history)
+		return
+	}
 	chat := b.chatOf(evt.Info)
+	if chat.Server == types.NewsletterServer {
+		b.emitChannelMessage(evt, history)
+		return
+	}
 	if ignored(chat) {
 		return
 	}
@@ -1055,6 +1072,10 @@ func (b *bridge) addQuote(out outEvent, chat types.JID, msg *waE2E.Message) {
 }
 
 func (b *bridge) emitInfo(info types.MessageInfo, text string, history bool, media *mediaInfo, msg *waE2E.Message, status ...string) {
+	b.emit(b.buildInfo(info, text, history, media, msg, status...))
+}
+
+func (b *bridge) buildInfo(info types.MessageInfo, text string, history bool, media *mediaInfo, msg *waE2E.Message, status ...string) outEvent {
 	ext := msg.GetExtendedTextMessage()
 	chat := b.chatOf(info)
 	sender := b.senderOf(info)
@@ -1066,7 +1087,9 @@ func (b *bridge) emitInfo(info types.MessageInfo, text string, history bool, med
 	if !info.IsGroup && !info.IsFromMe {
 		hint = info.PushName
 	}
-	b.resolveName(chat, hint)
+	if chat != types.StatusBroadcastJID {
+		b.resolveName(chat, hint)
+	}
 	out := outEvent{
 		"type":       "message",
 		"chat":       chat.String(),
@@ -1123,7 +1146,7 @@ func (b *bridge) emitInfo(info types.MessageInfo, text string, history bool, med
 			out["ptt"] = media.ptt
 		}
 	}
-	b.emit(out)
+	return out
 }
 
 func (b *bridge) mentionsOf(msg *waE2E.Message) map[string]string {
@@ -1162,9 +1185,22 @@ func (b *bridge) handle(raw any) {
 			b.emitInfo(evt.Info, "⏳ Aguardando mensagem. Isso pode levar alguns instantes.", false, nil, nil, "", "waiting")
 		}
 	case *events.HistorySync:
+		for _, raw := range evt.Data.GetStatusV3Messages() {
+			if parsed, err := b.client.ParseWebMessage(types.StatusBroadcastJID, raw); err == nil {
+				b.emitStatus(parsed, true)
+			}
+		}
 		for _, conv := range evt.Data.GetConversations() {
 			chatJID, err := types.ParseJID(conv.GetID())
 			if err != nil {
+				continue
+			}
+			if chatJID == types.StatusBroadcastJID {
+				for _, item := range conv.GetMessages() {
+					if parsed, err := b.client.ParseWebMessage(chatJID, item.GetMessage()); err == nil {
+						b.emitStatus(parsed, true)
+					}
+				}
 				continue
 			}
 			chat := b.canonical(chatJID)
@@ -1217,6 +1253,10 @@ func (b *bridge) handle(raw any) {
 		}
 		b.emit(outEvent{"type": "typing", "chat": chat.String(), "sender": b.canonical(evt.Sender).String(), "status": state})
 	case *events.Receipt:
+		if evt.Chat == types.StatusBroadcastJID {
+			b.statusReceipt(evt)
+			break
+		}
 		status := ""
 		switch evt.Type {
 		case types.ReceiptTypeDelivered:
@@ -1253,6 +1293,15 @@ func (b *bridge) handle(raw any) {
 		go b.emitPrivacy(b.client.GetPrivacySettings(b.ctx))
 		go b.refreshBlocklist()
 		go b.resyncLocks()
+		go b.syncChannels()
+	case *events.NewsletterJoin:
+		go b.announceChannel(&evt.NewsletterMetadata, true)
+	case *events.NewsletterLeave:
+		b.emit(outEvent{"type": "deleted", "jid": evt.ID.String()})
+	case *events.NewsletterMuteChange:
+		b.emit(outEvent{"type": "settings", "jid": evt.ID.String(), "muted": evt.Mute == types.NewsletterMuteOn})
+	case *events.NewsletterLiveUpdate:
+		b.emitChannelCounts(evt.JID, evt.Messages)
 	case *events.Picture:
 		go b.fetchAvatar(b.canonical(evt.JID), "")
 	case *events.PushName:
@@ -1738,6 +1787,12 @@ func (b *bridge) markPlayed(cmd command) {
 }
 
 func (b *bridge) fetchAvatar(jid types.JID, existingID string) {
+	if jid.Server == types.NewsletterServer {
+		if meta, err := b.client.GetNewsletterInfo(b.ctx, jid); err == nil {
+			b.channelAvatar(meta, existingID)
+		}
+		return
+	}
 	if ignored(jid) {
 		return
 	}
@@ -1890,6 +1945,26 @@ func (b *bridge) dispatch(cmd command) {
 		go b.groupInvite(cmd)
 	case "group_join":
 		go b.joinGroup(cmd)
+	case "status_seen":
+		go b.statusSeen(cmd)
+	case "status_text":
+		go b.postTextStatus(cmd)
+	case "status_delete":
+		go b.deleteStatus(cmd)
+	case "channel_follow":
+		go b.followChannel(cmd)
+	case "channel_unfollow":
+		go b.unfollowChannel(cmd)
+	case "channel_mute":
+		go b.muteChannel(cmd)
+	case "channel_react":
+		go b.reactChannel(cmd)
+	case "channel_open":
+		go b.openChannel(cmd)
+	case "channel_viewed":
+		go b.channelViewed(cmd)
+	case "channel_older":
+		go b.olderChannelMessages(cmd)
 	case "subscribe":
 		go b.subscribe(cmd)
 	case "typing":
