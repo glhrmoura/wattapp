@@ -84,6 +84,20 @@ struct BridgeEvent: Decodable {
     var member: Bool?
     var download: String?
     var mentions: [String: String]?
+    var role: String?
+    var verified: Bool?
+    var invite: String?
+    var serverId: Int?
+    var reactionCounts: [String: Int]?
+    var views: Int?
+    var argb: UInt32?
+    var items: [ChannelCountItem]?
+}
+
+struct ChannelCountItem: Decodable {
+    let serverId: Int
+    var reactionCounts: [String: Int]?
+    var views: Int?
 }
 
 final class WhatsAppBridge: @unchecked Sendable {
