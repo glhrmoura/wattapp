@@ -307,7 +307,13 @@ func (s *stateStore) apply(e inEvent) {
 		}
 		delete(s.pending, e.TempID)
 		c := s.chat(e.Chat)
-		c.insert(&storedMessage{ID: e.ID, Chat: e.Chat, Sender: s.SelfJID, FromMe: true, Text: p.text, Timestamp: e.Timestamp, Status: "sent", Media: p.media, Path: e.Path, QuotedID: p.quoted})
+		sent := &storedMessage{ID: e.ID, Chat: e.Chat, Sender: s.SelfJID, FromMe: true, Text: p.text, Timestamp: e.Timestamp, Status: "sent", Media: p.media, Path: e.Path, QuotedID: p.quoted, PreviewURL: e.PreviewURL, PreviewTitle: e.PreviewTitle}
+		if p.quoted != "" {
+			if q := c.find(p.quoted); q != nil {
+				sent.QuotedText, sent.QuotedSender, sent.QuotedSenderName = q.Text, q.Sender, q.SenderName
+			}
+		}
+		c.insert(sent)
 		c.Unread = 0
 	case "send_failed":
 		delete(s.pending, e.TempID)
@@ -482,30 +488,28 @@ func (s *stateStore) message(jid, id string) (storedMessage, bool) {
 	return storedMessage{}, false
 }
 
-func (s *stateStore) unreadIncoming(jid string) (ids []string, sender string) {
+func (s *stateStore) unreadIncoming(jid string) map[string][]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	out := map[string][]string{}
 	c := s.chats[jid]
 	if c == nil {
-		return nil, ""
+		return out
 	}
 	n := c.Unread
 	if n < 1 {
 		n = 1
 	}
-	for i := len(c.Messages) - 1; i >= 0 && len(ids) < n; i-- {
+	count := 0
+	for i := len(c.Messages) - 1; i >= 0 && count < n; i-- {
 		m := c.Messages[i]
 		if m.FromMe {
 			continue
 		}
-		if len(ids) == 0 {
-			sender = m.Sender
-		}
-		if m.Sender == sender {
-			ids = append(ids, m.ID)
-		}
+		out[m.Sender] = append(out[m.Sender], m.ID)
+		count++
 	}
-	return ids, sender
+	return out
 }
 
 func (s *stateStore) chatSummary(jid string) (chatSummary, bool) {

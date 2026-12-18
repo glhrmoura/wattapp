@@ -77,6 +77,7 @@ final class ChatStore {
     var contactAvatars: [String: String] = [:]
     var profiles: [String: ChatProfile] = [:]
     @ObservationIgnored private var requestedAvatars = Set<String>()
+    @ObservationIgnored private var requestedChatAvatars = Set<String>()
 
     @ObservationIgnored private var bridge: WhatsAppBridge?
     @ObservationIgnored private var indexByID: [String: Int] = [:]
@@ -88,7 +89,7 @@ final class ChatStore {
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var activeObserver: NSObjectProtocol?
     private static let immediateEvents: Set<String> = [
-        "qr", "qr_timeout", "paired", "connected", "offline_synced", "disconnected", "logged_out", "error"
+        "qr", "qr_timeout", "paired", "connected", "offline_synced", "disconnected", "logged_out", "error", "replaced"
     ]
     @ObservationIgnored let baseURL: URL
     @ObservationIgnored private var cacheURL: URL { baseURL.appendingPathComponent("wa-chats.json") }
@@ -187,7 +188,7 @@ final class ChatStore {
         switch connection {
         case .waitingQR, .pairing: true
         case .failed: chats.isEmpty
-        case .starting, .disconnected: !hasSession
+        case .starting: !hasSession
         case .connected: false
         }
     }
@@ -1188,9 +1189,10 @@ final class ChatStore {
                 if isComposing { bridge?.send(["cmd": "contacts"]) }
                 bridge?.send(["cmd": "presence", "value": NSApp.isActive])
                 if let selected = selectedChatID, !selected.hasSuffix("@g.us") { bridge?.send(["cmd": "subscribe", "chat": selected]) }
-                for chat in chats {
-                    bridge?.send(["cmd": "resolve", "chat": chat.id])
-                    requestAvatar(chat)
+                bridge?.send(["cmd": "resolve_all", "ids": chats.map(\.id)])
+                requestedChatAvatars.removeAll()
+                for chat in chats.sorted(by: { $0.lastActivity > $1.lastActivity }).prefix(30) {
+                    requestChatAvatar(chat)
                 }
             case "offline_synced":
                 settle(after: .seconds(1.5))
@@ -1198,6 +1200,8 @@ final class ChatStore {
                 if isConnected { connection = .starting }
             case "logged_out":
                 handleLoggedOut()
+            case "replaced":
+                connection = .failed("Esta conta foi aberta no WattApp em outro lugar. Clique em Tentar novamente para usá-la aqui.")
             case "error":
                 if let message = Self.friendlyError(event.message) { lastError = message }
             case "chat":
@@ -1561,6 +1565,11 @@ final class ChatStore {
         chats.removeAll { $0.id == from }
         rebuildIndex()
         if selectedChatID == from { selectedChatID = to }
+    }
+
+    func requestChatAvatar(_ chat: Chat) {
+        guard isConnected, requestedChatAvatars.insert(chat.id).inserted else { return }
+        requestAvatar(chat)
     }
 
     private func requestAvatar(_ chat: Chat) {

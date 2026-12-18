@@ -109,11 +109,7 @@ func (b *bridge) emitSetting(raw types.JID, key string, value bool) {
 }
 
 func (b *bridge) deleteChat(cmd command) {
-	parsed, err := types.ParseJID(cmd.Chat)
-	if err != nil {
-		return
-	}
-	if err := b.client.SendAppState(b.ctx, appstate.BuildDeleteChat(b.altJID(parsed), time.Time{}, nil, true)); err != nil {
+	if err := b.deleteChatErr(cmd); err != nil {
 		b.fail("delete", err)
 	}
 }
@@ -128,7 +124,9 @@ func (b *bridge) resyncLocks() {
 			return
 		}
 	}
-	os.WriteFile(flag, []byte("ok"), 0o644)
+	if err := os.WriteFile(flag, []byte("ok"), 0o644); err != nil {
+		b.fail("storage", err)
+	}
 }
 
 func (b *bridge) emitBlocklist(list *types.Blocklist) {
@@ -240,27 +238,11 @@ func (b *bridge) syncAllSettings() {
 }
 
 func (b *bridge) changeSetting(cmd command) {
-	parsed, err := types.ParseJID(cmd.Chat)
-	if err != nil {
-		return
-	}
-	target := b.altJID(parsed)
-	var patch appstate.PatchInfo
-	switch cmd.Cmd {
-	case "archive":
-		patch = appstate.BuildArchive(target, cmd.Value, time.Time{}, nil)
-	case "pin":
-		patch = appstate.BuildPin(target, cmd.Value)
-	case "mute":
-		patch = appstate.BuildMute(target, cmd.Value, time.Duration(cmd.Duration)*time.Second)
-	case "read":
-		patch = appstate.BuildMarkChatAsRead(target, cmd.Value, time.Time{}, nil)
-	default:
-		return
-	}
-	if err := b.client.SendAppState(b.ctx, patch); err != nil {
+	if err := b.changeSettingErr(cmd); err != nil {
 		b.fail(cmd.Cmd, err)
-		b.emitSettings(b.canonical(parsed))
+		if parsed, perr := types.ParseJID(cmd.Chat); perr == nil {
+			b.emitSettings(b.canonical(parsed))
+		}
 	}
 }
 
@@ -885,14 +867,7 @@ func (b *bridge) senderOf(info types.MessageInfo) types.JID {
 }
 
 func (b *bridge) reconnect() {
-	if b.client.Store.ID == nil || !b.reconnecting.TryLock() {
-		return
-	}
-	defer b.reconnecting.Unlock()
-	b.client.Disconnect()
-	if err := b.client.Connect(); err != nil {
-		b.fail("connect", err)
-	}
+	b.connectWithRetry()
 }
 
 func captionOf(m *waE2E.Message) string {
@@ -1322,7 +1297,7 @@ func (b *bridge) handle(raw any) {
 	case *events.LoggedOut:
 		b.emit(outEvent{"type": "logged_out"})
 	case *events.StreamReplaced:
-		b.emit(outEvent{"type": "error", "message": "Sessão aberta em outro lugar"})
+		b.emit(outEvent{"type": "replaced"})
 	case *events.Disconnected:
 		b.emit(outEvent{"type": "disconnected"})
 	case *events.KeepAliveTimeout:
@@ -1339,12 +1314,8 @@ type receiptTally struct {
 }
 
 func (b *bridge) groupSize(chat types.JID) int {
-	type cached struct {
-		size int
-		at   time.Time
-	}
 	if value, ok := b.groupSizes.Load(chat.String()); ok {
-		if c := value.(cached); time.Since(c.at) < 10*time.Minute {
+		if c, ok := value.(groupSizeEntry); ok && time.Since(c.at) < 10*time.Minute {
 			return c.size
 		}
 	}
@@ -1353,7 +1324,7 @@ func (b *bridge) groupSize(chat types.JID) int {
 		return 0
 	}
 	size := max(len(info.Participants)-1, 1)
-	b.groupSizes.Store(chat.String(), cached{size: size, at: time.Now()})
+	b.groupSizes.Store(chat.String(), groupSizeEntry{size: size, at: time.Now()})
 	return size
 }
 
@@ -1851,6 +1822,9 @@ func (b *bridge) emitContacts() {
 }
 
 func (b *bridge) dispatch(cmd command) {
+	if !b.commandChatValid(cmd) {
+		return
+	}
 	switch cmd.Cmd {
 	case "send":
 		go b.send(cmd)
@@ -1932,6 +1906,8 @@ func (b *bridge) dispatch(cmd command) {
 		go b.changeSetting(cmd)
 	case "resolve":
 		go b.resolveChat(cmd.Chat)
+	case "resolve_all":
+		go b.resolveAll(cmd.IDs)
 	case "reconnect":
 		go b.reconnect()
 	case "avatar":
@@ -1939,11 +1915,12 @@ func (b *bridge) dispatch(cmd command) {
 			go b.fetchAvatar(jid, cmd.PictureID)
 		}
 	case "logout":
-		if err := b.client.Logout(b.ctx); err != nil {
-			b.fail("logout", err)
-		}
-		b.emit(outEvent{"type": "logged_out"})
-		os.Exit(0)
+		go func() {
+			b.logout()
+			if b.client.Store.ID == nil {
+				os.Exit(0)
+			}
+		}()
 	}
 }
 
@@ -1977,7 +1954,11 @@ func openBridge(dbPath string, sink func(outEvent)) (*bridge, error) {
 		b.fail("database", err)
 		return nil, err
 	}
-	b.db, _ = sql.Open("sqlite3", dsn+"&mode=ro")
+	if db, err := sql.Open("sqlite3", dsn+"&mode=ro"); err == nil {
+		b.db = db
+	} else {
+		b.fail("database", err)
+	}
 	openRawStore(dbPath)
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
@@ -1986,6 +1967,7 @@ func openBridge(dbPath string, sink func(outEvent)) (*bridge, error) {
 	}
 	b.client = whatsmeow.NewClient(device, logger)
 	b.client.EmitAppStateEventsOnFullSync = true
+	b.client.AutomaticMessageRerequestFromPhone = true
 	b.client.AddEventHandler(b.handle)
 	return b, nil
 }
@@ -1994,11 +1976,15 @@ func (b *bridge) start() error {
 	if b.client.Store.ID != nil {
 		if err := b.client.Connect(); err != nil {
 			b.fail("connect", err)
-			return err
+			go b.connectWithRetry()
 		}
 		return nil
 	}
-	qr, _ := b.client.GetQRChannel(b.ctx)
+	qr, err := b.client.GetQRChannel(b.ctx)
+	if err != nil {
+		b.fail("pair", err)
+		return err
+	}
 	if err := b.client.Connect(); err != nil {
 		b.fail("connect", err)
 		return err

@@ -50,11 +50,6 @@ final class AccountManager {
         UserDefaults.standard.set(id, forKey: "currentAccount")
     }
 
-    func switchTo(index: Int) {
-        guard accounts.indices.contains(index) else { return }
-        switchTo(accounts[index].id)
-    }
-
     func addAccount() {
         if let pending = accounts.first(where: { $0.jid == nil }) {
             switchTo(pending.id)

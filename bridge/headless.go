@@ -35,7 +35,7 @@ func (h *hub) subscribe() (int, chan inEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.next++
-	ch := make(chan inEvent, 256)
+	ch := make(chan inEvent, 4096)
 	h.subs[h.next] = ch
 	return h.next, ch
 }
@@ -43,16 +43,22 @@ func (h *hub) subscribe() (int, chan inEvent) {
 func (h *hub) unsubscribe(id int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.subs, id)
+	if ch, ok := h.subs[id]; ok {
+		close(ch)
+		delete(h.subs, id)
+	}
 }
 
 func (h *hub) publish(e inEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, ch := range h.subs {
+	for id, ch := range h.subs {
 		select {
 		case ch <- e:
 		default:
+			log.Printf("event subscriber %d fell behind; closing its stream", id)
+			close(ch)
+			delete(h.subs, id)
 		}
 	}
 }
@@ -168,7 +174,10 @@ func (h *headless) await(match func(inEvent) bool, timeout time.Duration, trigge
 	deadline := time.After(timeout)
 	for {
 		select {
-		case e := <-ch:
+		case e, ok := <-ch:
+			if !ok {
+				return inEvent{}, errors.New("event stream overflowed while waiting for WhatsApp")
+			}
 			if match(e) {
 				return e, nil
 			}
@@ -486,11 +495,17 @@ func (h *headless) revoke(chatInput, id string) error {
 	if err != nil {
 		return err
 	}
-	if !m.FromMe {
+	if !m.FromMe && !strings.HasSuffix(chat, "@g.us") {
 		return errors.New("only your own messages can be deleted for everyone")
 	}
-	h.b.dispatch(command{Cmd: "revoke", Chat: chat, IDs: []string{id}})
-	h.ingest(outEvent{"type": "revoked", "chat": chat, "id": id, "fromMe": true})
+	parsed, err := types.ParseJID(chat)
+	if err != nil {
+		return err
+	}
+	if err := h.b.revokeOne(parsed, command{ID: id, FromMe: m.FromMe, Sender: m.Sender}); err != nil {
+		return err
+	}
+	h.ingest(outEvent{"type": "revoked", "chat": chat, "id": id, "fromMe": m.FromMe})
 	return nil
 }
 
@@ -502,12 +517,13 @@ func (h *headless) markRead(chatInput string) error {
 	if err != nil {
 		return err
 	}
-	ids, sender := h.store.unreadIncoming(chat)
-	if len(ids) > 0 {
+	for sender, ids := range h.store.unreadIncoming(chat) {
 		h.b.dispatch(command{Cmd: "mark_read", Chat: chat, IDs: ids, Sender: sender})
 	}
 	if c, ok := h.store.chatSummary(chat); ok && c.Unread > 0 {
-		h.b.dispatch(command{Cmd: "read", Chat: chat, Value: true})
+		if err := h.b.changeSettingErr(command{Cmd: "read", Chat: chat, Value: true}); err != nil {
+			return err
+		}
 	}
 	h.ingest(outEvent{"type": "settings", "jid": chat, "unread": false})
 	return nil
@@ -531,23 +547,39 @@ func (h *headless) changeSettings(chatInput string, c settingsChange) (chatSumma
 		return chatSummary{}, err
 	}
 	if c.Archived != nil {
-		h.b.changeSetting(command{Cmd: "archive", Chat: chat, Value: *c.Archived})
+		if err := h.b.changeSettingErr(command{Cmd: "archive", Chat: chat, Value: *c.Archived}); err != nil {
+			return chatSummary{}, fmt.Errorf("archive: %w", err)
+		}
 		h.ingest(outEvent{"type": "settings", "jid": chat, "archived": *c.Archived})
 	}
 	if c.Pinned != nil {
-		h.b.changeSetting(command{Cmd: "pin", Chat: chat, Value: *c.Pinned})
+		if err := h.b.changeSettingErr(command{Cmd: "pin", Chat: chat, Value: *c.Pinned}); err != nil {
+			return chatSummary{}, fmt.Errorf("pin: %w", err)
+		}
 		h.ingest(outEvent{"type": "settings", "jid": chat, "pinned": *c.Pinned})
 	}
 	if c.Muted != nil {
-		h.b.changeSetting(command{Cmd: "mute", Chat: chat, Value: *c.Muted, Duration: c.MuteSeconds})
+		if err := h.b.changeSettingErr(command{Cmd: "mute", Chat: chat, Value: *c.Muted, Duration: c.MuteSeconds}); err != nil {
+			return chatSummary{}, fmt.Errorf("mute: %w", err)
+		}
 		h.ingest(outEvent{"type": "settings", "jid": chat, "muted": *c.Muted})
 	}
 	if c.MarkedUnread != nil {
-		h.b.changeSetting(command{Cmd: "read", Chat: chat, Value: !*c.MarkedUnread})
+		if err := h.b.changeSettingErr(command{Cmd: "read", Chat: chat, Value: !*c.MarkedUnread}); err != nil {
+			return chatSummary{}, fmt.Errorf("mark unread: %w", err)
+		}
 		h.ingest(outEvent{"type": "settings", "jid": chat, "unread": *c.MarkedUnread})
 	}
 	if c.Blocked != nil {
-		h.b.block(command{Chat: chat, Value: *c.Blocked})
+		_, err := h.await(func(e inEvent) bool {
+			return e.Type == "blocklist" || (e.Type == "error" && strings.HasPrefix(e.Message, "block"))
+		}, 20*time.Second, func() { go h.b.block(command{Chat: chat, Value: *c.Blocked}) })
+		if err != nil {
+			return chatSummary{}, err
+		}
+		if h.store.isBlocked(chat) != *c.Blocked {
+			return chatSummary{}, errors.New("WhatsApp did not apply the block change")
+		}
 	}
 	sum, _ := h.store.chatSummary(chat)
 	return sum, nil
@@ -561,7 +593,9 @@ func (h *headless) deleteChat(chatInput string) error {
 	if err != nil {
 		return err
 	}
-	h.b.deleteChat(command{Chat: chat})
+	if err := h.b.deleteChatErr(command{Chat: chat}); err != nil {
+		return err
+	}
 	h.ingest(outEvent{"type": "deleted", "jid": chat})
 	return nil
 }
@@ -629,7 +663,10 @@ func (h *headless) waitForMessages(chatInput string, timeout time.Duration) ([]s
 	var grace <-chan time.Time
 	for {
 		select {
-		case e := <-ch:
+		case e, ok := <-ch:
+			if !ok {
+				return out, nil
+			}
 			if e.Type != "message" || e.History || e.FromMe || (chat != "" && e.Chat != chat) {
 				continue
 			}

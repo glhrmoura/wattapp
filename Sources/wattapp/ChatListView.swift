@@ -414,6 +414,10 @@ struct ChatRow: View {
     @State private var hovering = false
 
     var body: some View {
+        rowContent.onAppear { store?.requestChatAvatar(chat) }
+    }
+
+    private var rowContent: some View {
         HStack(spacing: 16) {
             if selecting {
                 Image(systemName: checked ? "checkmark.circle.fill" : "circle")

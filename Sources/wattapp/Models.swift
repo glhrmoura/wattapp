@@ -238,6 +238,5 @@ enum ConnectionState: Equatable {
     case waitingQR(String)
     case pairing
     case connected(name: String)
-    case disconnected
     case failed(String)
 }
