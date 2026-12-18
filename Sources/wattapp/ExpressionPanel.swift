@@ -387,11 +387,12 @@ struct StickerGrid: View {
         }
     }
 
-    static func renderSticker(from url: URL) -> URL? {
+    static func renderSticker(from url: URL, fill: Bool = false) -> URL? {
         guard let image = NSImage(contentsOf: url) else { return nil }
         let side: CGFloat = 512
         let size = image.size
-        let scale = min(side / max(size.width, 1), side / max(size.height, 1))
+        let ratios = (side / max(size.width, 1), side / max(size.height, 1))
+        let scale = fill ? max(ratios.0, ratios.1) : min(ratios.0, ratios.1)
         let drawn = CGSize(width: size.width * scale, height: size.height * scale)
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(side), pixelsHigh: Int(side), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
         NSGraphicsContext.saveGraphicsState()
