@@ -55,7 +55,8 @@ struct MessageBubble: View {
     private var isVideo: Bool { message.mediaKind == "video" && !(message.revoked ?? false) }
     private var isPendingImage: Bool { message.mediaKind == "image" && image == nil && message.canDownload }
     private var isVisual: Bool { image != nil || isVideo || isPendingImage }
-    private var isFramed: Bool { isVisual || isDocument }
+    private var isFramed: Bool { isVisual || isDocument || isLocation }
+    private var isLocation: Bool { message.location != nil && !(message.revoked ?? false) }
 
     private var isSticker: Bool { message.mediaKind == "sticker" && image != nil }
     private var showActions: Bool { actions != nil && (hovering || showReactions || menuOpen) }
@@ -304,8 +305,7 @@ struct MessageBubble: View {
                 PollBody(message: message, poll: poll)
                 timestamp.frame(maxWidth: .infinity, alignment: .trailing)
             } else if let location = message.location {
-                LocationBody(location: location)
-                timestamp.frame(maxWidth: .infinity, alignment: .trailing)
+                LocationBody(location: location, timestamp: AnyView(timestamp))
             } else if let cards = message.vcards, !cards.isEmpty {
                 ContactCardBody(cards: cards)
                 timestamp.frame(maxWidth: .infinity, alignment: .trailing)
@@ -510,6 +510,7 @@ struct MessageBubble: View {
         if image != nil { return message.caption != nil }
         if message.revoked ?? false { return false }
         if message.mediaKind == "audio" { return false }
+        if message.poll != nil || message.location != nil || !(message.vcards ?? []).isEmpty { return false }
         if message.mediaKind == "document" || isVideo || isPendingImage { return message.caption != nil }
         return !message.isViewOnce
     }
