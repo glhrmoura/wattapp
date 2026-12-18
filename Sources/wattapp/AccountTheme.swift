@@ -326,8 +326,8 @@ struct SheetHeader: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .pointerStyle(.link)
                 .onHover { hovering = $0 }
+                .handCursor()
                 .animation(.easeOut(duration: 0.12), value: hovering)
                 .help("Fechar")
             }
@@ -434,14 +434,25 @@ struct PillButtonStyle: ButtonStyle {
     var prominent = false
 
     func makeBody(configuration: Configuration) -> some View {
+        PillLabel(configuration: configuration, prominent: prominent)
+    }
+}
+
+private struct PillLabel: View {
+    let configuration: ButtonStyleConfiguration
+    let prominent: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
         configuration.label
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(prominent ? Color.black : Color.primary)
             .padding(.horizontal, 18)
             .frame(height: 30)
             .background(Capsule().fill(prominent ? Palette.accent : Color.primary.opacity(0.1)))
-            .opacity(configuration.isPressed ? 0.75 : 1)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
             .contentShape(Capsule())
+            .handCursor(isEnabled)
     }
 }
 
