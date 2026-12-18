@@ -60,7 +60,15 @@ struct MessageBubble: View {
 
     private var isSticker: Bool { message.mediaKind == "sticker" && image != nil }
     private var showActions: Bool { actions != nil && (hovering || showReactions || menuOpen) }
+    private var reactionTotal: Int {
+        if let counts = message.reactionCounts { return counts.values.reduce(0, +) }
+        return message.reactions?.count ?? 0
+    }
+
     private var reactionList: [String] {
+        if let counts = message.reactionCounts {
+            return counts.filter { $0.value > 0 }.sorted { $0.value > $1.value }.prefix(3).map(\.key)
+        }
         let values = (message.reactions ?? [:]).values.sorted()
         var seen = Set<String>()
         return values.filter { seen.insert($0).inserted }
@@ -195,7 +203,7 @@ struct MessageBubble: View {
     }
 
     private var stickerReactionPill: some View {
-        let count = message.reactions?.count ?? 0
+        let count = reactionTotal
         return HStack(spacing: 3) {
             ForEach(reactionList, id: \.self) { Text($0) }
             if count > 1 {
@@ -214,7 +222,29 @@ struct MessageBubble: View {
         .popover(isPresented: $showReactionDetails, arrowEdge: .bottom) { reactionDetails }
     }
 
+    @ViewBuilder
     private var reactionDetails: some View {
+        if let counts = message.reactionCounts {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(counts.filter { $0.value > 0 }.sorted { $0.value > $1.value }, id: \.key) { emoji, count in
+                    HStack(spacing: 10) {
+                        Text(emoji).font(.system(size: 18))
+                        Text(count.formatted()).font(.system(size: 13, weight: .medium))
+                        Spacer(minLength: 0)
+                        if message.reactions?["me"] == emoji {
+                            Text("Você").font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .frame(minWidth: 160)
+        } else {
+            personReactionDetails
+        }
+    }
+
+    private var personReactionDetails: some View {
         ReactionDetails(
             reactions: message.reactions ?? [:],
             reactor: actions?.reactor ?? { Reactor(name: $0, colorIndex: 0) },
@@ -226,7 +256,7 @@ struct MessageBubble: View {
     }
 
     private var reactionPill: some View {
-        let count = message.reactions?.count ?? 0
+        let count = reactionTotal
         return HStack(spacing: 2) {
             ForEach(reactionList, id: \.self) { Text($0) }
             if count > 1 {
