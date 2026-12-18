@@ -73,7 +73,7 @@ struct ConversationView: View {
                     }
                     .buttonStyle(.plain)
                     .pointerStyle(.link)
-                    .help(chat.isGroup ? "Dados do grupo" : "Dados do contato")
+                    .help(chat.isChannel ? "Dados do canal" : chat.isGroup ? "Dados do grupo" : "Dados do contato")
                 }
                 .hiddenSharedBackground()
                 if #available(macOS 26.0, *) {
@@ -90,6 +90,9 @@ struct ConversationView: View {
                     .buttonStyle(.plain)
                     .keyboardShortcut("f", modifiers: .command)
                     .help("Pesquisar na conversa (⌘F)")
+                    if chat.isChannel {
+                        channelMenu(chat)
+                    } else {
                     Menu {
                         Button("Chamada de voz", systemImage: "phone") {}
                             .disabled(true)
@@ -141,6 +144,7 @@ struct ConversationView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("Mais opções")
+                    }
                     Button {
                         store.select(nil)
                     } label: {
@@ -197,8 +201,13 @@ struct ConversationView: View {
                 ForwardSheet(messages: forwarding)
             }
             .sheet(isPresented: $showProfile) {
-                ProfileSheet(chatID: chatID)
-                    .environment(store)
+                if chat.isChannel {
+                    ChannelInfoSheet(chatID: chatID)
+                        .environment(store)
+                } else {
+                    ProfileSheet(chatID: chatID)
+                        .environment(store)
+                }
             }
             .onDisappear {
                 store.cancelEditing(in: chatID)
@@ -219,7 +228,7 @@ struct ConversationView: View {
                             HStack(spacing: 6) {
                                 if store.loadingOlder.contains(chat.id) {
                                     ProgressView().controlSize(.mini)
-                                    Text("Pedindo mensagens ao celular…")
+                                    Text(chat.isChannel ? "Carregando atualizações…" : "Pedindo mensagens ao celular…")
                                 } else {
                                     Image(systemName: "clock.arrow.circlepath")
                                     Text("Carregar mensagens anteriores")
@@ -659,7 +668,12 @@ struct ConversationView: View {
         }
         .id(message.id)
         .contextMenu {
-            if !selecting, let actions = actions(for: message) {
+            if !selecting, chat.isChannel, let actions = actions(for: message) {
+                Button("Copiar", systemImage: "doc.on.doc", action: actions.copy)
+                if let forward = actions.forward {
+                    Button("Encaminhar", systemImage: "arrowshape.turn.up.right", action: forward)
+                }
+            } else if !selecting, let actions = actions(for: message) {
                 if let reply = actions.reply {
                     Button("Responder", systemImage: "arrowshape.turn.up.left", action: reply)
                 }
@@ -693,6 +707,37 @@ struct ConversationView: View {
         }
     }
 
+    private func channelMenu(_ chat: Chat) -> some View {
+        Menu {
+            Button("Dados do canal", systemImage: "info.circle") { showProfile = true }
+            Button(chat.isMuted ? "Ativar notificações" : "Silenciar notificações", systemImage: chat.isMuted ? "bell" : "bell.slash") {
+                store.setChannelMuted(chatID, !chat.isMuted)
+            }
+            if let link = chat.channel?.link {
+                Button("Copiar link do canal", systemImage: "link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(link, forType: .string)
+                }
+            }
+            Divider()
+            Button("Fechar canal") { store.select(nil) }
+                .keyboardShortcut(.escape, modifiers: [])
+            if chat.channel?.isAdmin != true {
+                Button("Deixar de seguir", role: .destructive) { store.unfollowChannel(chatID) }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 40, height: 28)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Mais opções")
+    }
+
     private func breaksGroup(_ first: Message, _ second: Message, isGroup: Bool) -> Bool {
         first.isOutgoing != second.isOutgoing
             || (isGroup && first.senderName != second.senderName)
@@ -714,8 +759,8 @@ struct ConversationView: View {
             isFavorite: message.mediaPath.map(StickerFavorites.contains) ?? false,
             select: { startSelecting(message.id) },
             delete: { startSelecting(message.id) },
-            reply: message.canReply ? { store.reply(to: message, in: chatID) } : nil,
-            edit: message.canEdit ? { startEditing(message) } : nil,
+            reply: message.canReply && chat?.isChannel != true ? { store.reply(to: message, in: chatID) } : nil,
+            edit: message.canEdit && chat?.isChannel != true ? { startEditing(message) } : nil,
             reactor: { reactor($0) }
         )
     }
@@ -1225,7 +1270,8 @@ struct ConversationHeader: View {
                 isGroup: chat.isGroup,
                 size: 36,
                 imagePath: chat.avatarPath,
-                imageID: chat.avatarID
+                imageID: chat.avatarID,
+                symbol: chat.isChannel ? "megaphone.fill" : nil
             )
             VStack(alignment: .leading, spacing: 1) {
                 Text(isSelf ? chat.displayTitle + " (Você)" : chat.displayTitle)
