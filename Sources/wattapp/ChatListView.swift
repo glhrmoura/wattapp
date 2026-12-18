@@ -24,17 +24,21 @@ struct ChatListView: View {
                         NSApp.keyWindow?.makeFirstResponder(nil)
                     }
                 }
-            FilterBar(selection: $store.filter)
-                .padding(.horizontal, 12)
-                .padding(.top, 14)
-                .padding(.bottom, 8)
+            if store.showChannels {
+                Color.clear.frame(height: 10)
+            } else {
+                FilterBar(selection: $store.filter)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 14)
+                    .padding(.bottom, 8)
+            }
 
             ScrollView {
                 LazyVStack(spacing: 2) {
                 if allArchived {
                     AllArchivedNotice(count: store.archivedUnreadCount) { store.showArchived = true }
                         .padding(.top, 150)
-                } else if store.archivedCount > 0 && !store.showArchived && !store.showLocked && store.searchText.isEmpty {
+                } else if store.archivedCount > 0 && !store.showArchived && !store.showLocked && !store.showChannels && store.searchText.isEmpty {
                     Button {
                         store.showArchived = true
                     } label: {
@@ -80,7 +84,7 @@ struct ChatListView: View {
                     .contextMenu { if !store.isSelecting { ChatMenu(chat: chat) } }
                 }
 
-                if !store.visibleChats.isEmpty && !store.showArchived && !store.showLocked {
+                if !store.visibleChats.isEmpty && !store.showArchived && !store.showLocked && !store.showChannels {
                     EncryptionFooter()
                         .padding(.horizontal, 10)
                 }
@@ -91,7 +95,16 @@ struct ChatListView: View {
             }
             .overlay {
                 if store.visibleChats.isEmpty && !allArchived {
-                    if store.searchText.isEmpty && store.showLocked {
+                    if store.searchText.isEmpty && store.showChannels {
+                        ContentUnavailableView {
+                            Label("Nenhum canal", systemImage: "megaphone")
+                        } description: {
+                            Text("Siga canais para receber atualizações de pessoas e organizações.")
+                        } actions: {
+                            Button("Seguir um canal") { store.showFollowChannel = true }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    } else if store.searchText.isEmpty && store.showLocked {
                         ContentUnavailableView {
                             Label {
                                 Text("Nenhuma conversa trancada")
@@ -113,6 +126,7 @@ struct ChatListView: View {
         }
 
         .onExitCommand { if store.isSelecting { store.stopSelecting() } }
+        .sheet(isPresented: $store.showFollowChannel) { FollowChannelSheet() }
         .toolbar {
             ToolbarItem {
                 if inSubpage {
@@ -136,7 +150,7 @@ struct ChatListView: View {
                 ToolbarSpacer(.flexible)
             }
             ToolbarItem {
-                Text(store.showLocked ? "Conversas trancadas" : store.showArchived ? "Arquivadas" : "Conversas")
+                Text(store.showChannels ? "Canais" : store.showLocked ? "Conversas trancadas" : store.showArchived ? "Arquivadas" : "Conversas")
                     .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
                     .fixedSize()
@@ -155,6 +169,9 @@ struct ChatListView: View {
                             .padding(.horizontal, 8)
                     }
                     .help(store.isSelecting ? "Concluir seleção" : "Selecionar conversas")
+                } else if store.showChannels {
+                    Button("Seguir canal", systemImage: "plus") { store.showFollowChannel = true }
+                        .help("Seguir um canal pelo link")
                 } else {
                     NewChatButton(action: onNewChat)
                 }
@@ -231,6 +248,32 @@ struct ChatMenu: View {
     let chat: Chat
 
     var body: some View {
+        if chat.isChannel {
+            Button(chat.isMuted ? "Ativar notificações" : "Silenciar notificações", systemImage: chat.isMuted ? "bell" : "bell.slash") {
+                store.setChannelMuted(chat.id, !chat.isMuted)
+            }
+            if chat.unreadCount > 0 {
+                Button("Marcar como lido", systemImage: "message") { store.clearChannelUnread(chat.id) }
+            }
+            if let link = chat.channel?.link {
+                Button("Copiar link do canal", systemImage: "link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(link, forType: .string)
+                }
+            }
+            if chat.channel?.isAdmin != true {
+                Divider()
+                Button("Deixar de seguir", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                    store.unfollowChannel(chat.id)
+                }
+            }
+        } else {
+            conversationItems
+        }
+    }
+
+    @ViewBuilder
+    private var conversationItems: some View {
         if !chat.isLocked {
             Button(chat.isArchived ? "Desarquivar conversa" : "Arquivar conversa", systemImage: "archivebox") {
                 store.toggleArchive(chat.id)
@@ -425,7 +468,7 @@ struct ChatRow: View {
                     .foregroundStyle(checked ? Palette.accent : Color.secondary.opacity(0.6))
                     .transition(.move(edge: .leading).combined(with: .opacity))
             }
-            AvatarView(name: chat.title, colorIndex: chat.colorIndex, isGroup: chat.isGroup, size: 50, imagePath: chat.avatarPath, imageID: chat.avatarID)
+            AvatarView(name: chat.title, colorIndex: chat.colorIndex, isGroup: chat.isGroup, size: 50, imagePath: chat.avatarPath, imageID: chat.avatarID, symbol: chat.isChannel ? "megaphone.fill" : nil)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(chat.displayTitle)
@@ -542,7 +585,7 @@ struct ChatRow: View {
 
     private func previewText(_ message: Message) -> AttributedString {
         let text = message.isViewOnce ? AttributedString(message.viewOnceTitle) : RichText.inline(message.displayText)
-        if chat.isGroup, let sender = message.senderName { return AttributedString("\(sender.split(separator: " ").first ?? ""): ") + text }
+        if chat.isGroup, !chat.isChannel, let sender = message.senderName { return AttributedString("\(sender.split(separator: " ").first ?? ""): ") + text }
         return text
     }
 }
@@ -555,6 +598,7 @@ struct AvatarView: View {
     var imagePath: String?
     var imageID: String?
     var cornerRadius: CGFloat?
+    var symbol: String?
 
     private var shape: AnyShape {
         if let cornerRadius { AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)) } else { AnyShape(Circle()) }
@@ -570,7 +614,7 @@ struct AvatarView: View {
                     .frame(width: size, height: size)
                     .clipShape(shape)
             } else {
-                Image(systemName: isGroup ? "person.2.fill" : "person.fill")
+                Image(systemName: symbol ?? (isGroup ? "person.2.fill" : "person.fill"))
                     .font(.system(size: size * 0.32))
             }
         }
