@@ -59,6 +59,8 @@ struct ContentView: View {
                             Group {
                                 if store.isComposing {
                                     NewChatView()
+                                } else if store.showStatus {
+                                    StatusListView()
                                 } else {
                                     ChatListView(onNewChat: { store.startComposing() })
                                 }
@@ -81,7 +83,9 @@ struct ContentView: View {
                 } detail: {
                     VStack(spacing: 0) {
                         if theme == nil { Divider() } else { ThemeLine() }
-                        if let chat = store.selectedChat {
+                        if store.showStatus {
+                            StatusDetailView()
+                        } else if let chat = store.selectedChat {
                             ConversationView(chatID: chat.id)
                                 .id(chat.id)
                         } else {
