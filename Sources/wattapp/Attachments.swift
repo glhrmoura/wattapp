@@ -166,7 +166,8 @@ final class PasteMonitor {
             guard let self, self.enabled,
                   event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
                   event.charactersIgnoringModifiers?.lowercased() == "v",
-                  event.window?.isKeyWindow == true else { return event }
+                  let window = event.window, window.isKeyWindow,
+                  window.sheetParent == nil, window.attachedSheet == nil else { return event }
             return handler() ? nil : event
         }
     }
@@ -196,53 +197,84 @@ enum AttachmentPicker {
 }
 
 struct AttachmentMenu: View {
-    @Environment(\.colorScheme) private var scheme
     var onFiles: () -> Void
     var onMedia: () -> Void
+    var onSticker: () -> Void
     var onAudio: () -> Void
     var onPoll: () -> Void
     var onContact: () -> Void
     var onLocation: () -> Void
 
-    private let columns = Array(repeating: GridItem(.fixed(78), spacing: 12), count: 3)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            AttachmentMenuRow(title: "Fotos e vídeos", symbol: "photo.on.rectangle.angled", color: Color(red: 0.0, green: 0.62, blue: 0.95), action: onMedia)
+            AttachmentMenuRow(title: "Nova figurinha", subtitle: "De imagem, GIF ou link", symbol: "face.smiling.inverse", color: Color(red: 0.13, green: 0.75, blue: 0.42), shortcut: "S", action: onSticker)
+            AttachmentMenuRow(title: "Arquivo", symbol: "doc.fill", color: Color(red: 0.49, green: 0.38, blue: 0.95), action: onFiles)
+            AttachmentMenuRow(title: "Áudio", symbol: "headphones", color: Color(red: 0.98, green: 0.45, blue: 0.2), action: onAudio)
+            Divider().padding(.horizontal, 10).padding(.vertical, 4)
+            AttachmentMenuRow(title: "Enquete", symbol: "chart.bar.fill", color: Color(red: 0.98, green: 0.7, blue: 0.1), action: onPoll)
+            AttachmentMenuRow(title: "Contato", symbol: "person.fill", color: Color(red: 0.0, green: 0.68, blue: 0.85), action: onContact)
+            AttachmentMenuRow(title: "Localização", symbol: "mappin.and.ellipse", color: Color(red: 0.95, green: 0.27, blue: 0.35), action: onLocation)
+        }
+        .padding(8)
+        .fixedSize()
+    }
+}
+
+private struct AttachmentMenuRow: View {
+    let title: String
+    var subtitle: String?
+    let symbol: String
+    let color: Color
+    var shortcut: KeyEquivalent?
+    let action: () -> Void
+    @State private var hovering = false
 
     var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
-            item("Arquivo", symbol: "folder.fill", color: Color(red: 0.31, green: 0.62, blue: 0.91), action: onFiles)
-            item("Fotos e vídeos", symbol: "photo.fill.on.rectangle.fill", color: Color(red: 0.33, green: 0.6, blue: 0.98), action: onMedia)
-            item("Áudio", symbol: "headphones", color: Color(red: 0.98, green: 0.55, blue: 0.2), action: onAudio)
-            item("Enquete", symbol: "text.alignleft", color: Color(red: 1, green: 0.73, blue: 0.22), action: onPoll)
-            item("Contato", symbol: "person.crop.circle", color: Color(red: 0.3, green: 0.75, blue: 0.95), action: onContact)
-            item("Localização", symbol: "mappin.circle.fill", color: Color(red: 0.2, green: 0.78, blue: 0.45), action: onLocation)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 18)
-    }
-
-    private func item(_ title: String, symbol: String, color: Color, action: (() -> Void)?) -> some View {
-        Button {
-            action?()
-        } label: {
-            VStack(spacing: 8) {
+        Button(action: action) {
+            HStack(spacing: 12) {
                 Image(systemName: symbol)
-                    .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(color)
-                    .frame(width: 60, height: 60)
-                    .background(Circle().fill(Color.primary.opacity(scheme == .dark ? 0.1 : 0.06)))
-                Text(title)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize()
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 30, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(color.gradient))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .fixedSize()
+                Spacer(minLength: 16)
+                if let shortcut {
+                    Text("⌘⇧\(String(shortcut.character).uppercased())")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(.tertiary)
+                }
             }
-            .frame(width: 78)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(minWidth: 240)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(hovering ? 0.08 : 0))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
-        .pointerStyle(action == nil ? nil : .link)
-        .disabled(action == nil)
-        .opacity(action == nil ? 0.4 : 1)
-        .help(action == nil ? "Ainda não disponível" : title)
+        .pointerStyle(.link)
+        .onHover { inside in
+            hovering = inside
+            if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+        }
+        .onDisappear { if hovering { NSCursor.pop() } }
+        .animation(.easeOut(duration: 0.1), value: hovering)
     }
 }
 
