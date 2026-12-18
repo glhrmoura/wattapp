@@ -31,6 +31,9 @@ final class ChatStore {
     var replyOrigin: [Chat.ID: Chat.ID] = [:]
     var loadingOlder = Set<Chat.ID>()
     var pairCode: String?
+    var pendingClear: Chat.ID?
+    var checkingNumber: String?
+    @ObservationIgnored private var forwardFallbacks: [String: (message: Message, chat: Chat.ID)] = [:]
     var privacy: [String: String] = [:]
     var editing: [Chat.ID: Message] = [:]
     @ObservationIgnored private var pendingEdits: [Message.ID: (text: String, edited: Bool?)] = [:]
@@ -553,15 +556,32 @@ final class ChatStore {
     func finishEditing(_ text: String, in chatID: Chat.ID) {
         guard let original = editing.removeValue(forKey: chatID) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != original.text,
+        let isCaption = original.mediaKind != nil
+        guard isCaption || !trimmed.isEmpty, trimmed != original.editableText,
               let i = indexByID[chatID],
               let m = chats[i].messages.firstIndex(where: { $0.id == original.id }) else { return }
         pendingEdits[original.id] = (chats[i].messages[m].text, chats[i].messages[m].edited)
-        chats[i].messages[m].text = trimmed
+        if isCaption {
+            let base = chats[i].messages[m].text.components(separatedBy: " · ").first ?? chats[i].messages[m].text
+            chats[i].messages[m].caption = trimmed.isEmpty ? nil : trimmed
+            chats[i].messages[m].text = trimmed.isEmpty ? base : base + " · " + trimmed
+        } else {
+            chats[i].messages[m].text = trimmed
+            chats[i].messages[m].linkPreview = nil
+        }
         chats[i].messages[m].edited = true
-        chats[i].messages[m].linkPreview = nil
-        bridge?.send(["cmd": "edit", "chat": chatID, "id": original.id, "text": trimmed])
+        bridge?.send(["cmd": "edit", "chat": chatID, "id": original.id, "text": trimmed, "kind": original.mediaKind ?? "text"])
         scheduleSave()
+    }
+
+    func canRevoke(_ message: Message, in chatID: Chat.ID) -> Bool {
+        guard !(message.revoked ?? false), !message.isSystem, message.withinRevokeWindow else { return false }
+        if message.isOutgoing { return true }
+        return chatID.hasSuffix("@g.us") && profiles[chatID]?.selfAdmin == true
+    }
+
+    func requestClear(_ id: Chat.ID) {
+        pendingClear = id
     }
 
     private func takeQuote(for chatID: Chat.ID) -> QuotedMessage? {
@@ -570,6 +590,9 @@ final class ChatStore {
         let thumbnail: Data? = message.mediaKind == "image"
             ? message.mediaPath.flatMap { ImageCache.shared.image(at: $0) }.flatMap(Self.thumbnailData)
             : nil
+        let quoteThumb: Data? = thumbnail ?? (message.mediaKind == "video" || message.mediaKind == "sticker"
+            ? message.mediaPath.flatMap { ImageCache.shared.image(at: $0) }.flatMap(Self.thumbnailData)
+            : nil)
         return QuotedMessage(
             chat: origin,
             id: message.id,
@@ -578,7 +601,7 @@ final class ChatStore {
             fromMe: message.isOutgoing,
             text: message.quoteText,
             mediaKind: message.mediaKind,
-            thumbnail: thumbnail
+            thumbnail: quoteThumb
         )
     }
 
@@ -601,11 +624,13 @@ final class ChatStore {
             "quotedSender": quote.senderJID ?? "",
             "quotedText": quote.text,
             "quotedFromMe": quote.fromMe,
-            "quotedChat": quote.chat ?? ""
+            "quotedChat": quote.chat ?? "",
+            "quotedMedia": quote.mediaKind ?? "",
+            "quotedThumb": quote.thumbnail?.base64EncodedString() ?? ""
         ]
     }
 
-    func send(_ text: String, to id: Chat.ID, mentions picks: [String: String] = [:]) {
+    func send(_ text: String, to id: Chat.ID, mentions picks: [String: String] = [:], forwarded: Bool = false) {
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let i = indexByID[id] else { return }
         let tempID = "tmp-" + UUID().uuidString
@@ -627,11 +652,15 @@ final class ChatStore {
         var command: [String: any Sendable] = ["cmd": "send", "chat": id, "text": trimmed, "tempId": tempID]
         if !mentionedJIDs.isEmpty { command["mentions"] = mentionedJIDs }
         if let ephemeral = chats[i].ephemeral { command["expiration"] = ephemeral }
+        if forwarded {
+            command["forwarded"] = true
+            chats[i].messages[chats[i].messages.count - 1].forwarded = true
+        }
         bridge?.send(command.merging(Self.quoteFields(quote)) { $1 })
         scheduleSave()
     }
 
-    func sendAttachments(_ items: [Attachment], caption: String, to id: Chat.ID) {
+    func sendAttachments(_ items: [Attachment], caption: String, to id: Chat.ID, forwarded: Bool = false) {
         guard let i = indexByID[id], !items.isEmpty else { return }
         let trimmed = caption.trimmingCharacters(in: .whitespacesAndNewlines)
         let directory = baseURL.appendingPathComponent("outgoing")
@@ -643,6 +672,7 @@ final class ChatStore {
             let quote = n == 0 ? firstQuote : nil
             var quoteFields = Self.quoteFields(quote)
             if let ephemeral { quoteFields["expiration"] = ephemeral }
+            if forwarded { quoteFields["forwarded"] = true }
             let tempID = "tmp-" + UUID().uuidString
             let isImage = item.kind == .image
             let localKind: String? = switch item.kind {
@@ -667,7 +697,8 @@ final class ChatStore {
                 waveform: item.waveform,
                 quoted: quote,
                 isVoice: localKind == "audio" ? item.kind == .voice : nil,
-                expiration: ephemeral
+                expiration: ephemeral,
+                forwarded: forwarded ? true : nil
             ))
             Task.detached { [weak self] in
                 if let command = await item.command(chat: id, tempID: tempID, caption: text, directory: directory) {
@@ -718,6 +749,7 @@ final class ChatStore {
             if unarchive { $0.isArchived = false }
         }
         if unarchive { syncSetting("archive", id, false) }
+        syncSetting("lock", id, chat(id)?.isLocked)
         if chat(id)?.isLocked == true, !showLocked, selectedChatID == id { selectedChatID = nil }
     }
 
@@ -775,10 +807,20 @@ final class ChatStore {
         scheduleSave()
     }
 
+    static let minimumPhoneDigits = 10
+
     func newChat(phone: String) {
         let digits = phone.filter(\.isNumber)
-        guard digits.count >= 8 else { return }
-        let jid = digits + "@s.whatsapp.net"
+        guard digits.count >= Self.minimumPhoneDigits else { return }
+        guard isConnected else {
+            lastError = "Sem conexão para verificar o número."
+            return
+        }
+        checkingNumber = digits
+        bridge?.send(["cmd": "check_number", "text": digits])
+    }
+
+    private func openVerified(_ jid: String, digits: String) {
         let i = ensureChat(jid, name: "+" + digits, isGroup: false)
         chats[i].isArchived = false
         showArchived = false
@@ -847,7 +889,17 @@ final class ChatStore {
         sendReadReceipts(for: chat)
         syncSetting("read", id, true)
     }
-    func clearMessages(_ id: Chat.ID) { mutate(id) { $0.messages.removeAll() } }
+    func clearMessages(_ id: Chat.ID) {
+        let last = chat(id)?.messages.last(where: { !$0.id.hasPrefix("tmp-") && !$0.isSystem })
+        mutate(id) { $0.messages.removeAll() }
+        var command: [String: any Sendable] = ["cmd": "clear", "chat": id]
+        if let last {
+            command["id"] = last.id
+            command["fromMe"] = last.isOutgoing
+            command["seconds"] = Int(last.date.timeIntervalSince1970)
+        }
+        bridge?.send(command)
+    }
 
     func delete(_ id: Chat.ID) {
         delete([id])
@@ -924,6 +976,10 @@ final class ChatStore {
             "poll": "Não foi possível registrar o voto",
             "ephemeral": "Não foi possível alterar as mensagens temporárias",
             "history": "Não foi possível pedir mensagens anteriores ao celular",
+            "delete_for_me": "Não foi possível apagar a mensagem nos outros aparelhos",
+            "clear": "Não foi possível limpar a conversa nos outros aparelhos",
+            "lock": "Não foi possível sincronizar o trancamento da conversa",
+            "check_number": "Não foi possível verificar o número",
             "group": "Não foi possível alterar o grupo",
             "group_invite": "Não foi possível obter o link de convite",
             "group_join": "Não foi possível entrar no grupo pelo link"
@@ -954,14 +1010,24 @@ final class ChatStore {
         guard !ids.isEmpty else { return [] }
         let removed = chat(chatID)?.messages.filter { ids.contains($0.id) } ?? []
         if forEveryone {
-            let remote = ids.filter { !$0.hasPrefix("tmp-") }
-            if !remote.isEmpty { bridge?.send(["cmd": "revoke", "chat": chatID, "ids": Array(remote)]) }
+            for message in removed where !message.id.hasPrefix("tmp-") && canRevoke(message, in: chatID) {
+                bridge?.send([
+                    "cmd": "revoke", "chat": chatID, "id": message.id,
+                    "fromMe": message.isOutgoing, "sender": message.senderJID ?? ""
+                ])
+            }
             mutate(chatID) { chat in
                 for m in chat.messages.indices where ids.contains(chat.messages[m].id) {
-                    Self.markRevoked(&chat.messages[m], fromMe: true)
+                    Self.markRevoked(&chat.messages[m], fromMe: chat.messages[m].isOutgoing)
                 }
             }
         } else {
+            for message in removed where !message.id.hasPrefix("tmp-") && !message.isSystem {
+                bridge?.send([
+                    "cmd": "delete_for_me", "chat": chatID, "id": message.id, "fromMe": message.isOutgoing,
+                    "sender": message.senderJID ?? "", "seconds": Int(message.date.timeIntervalSince1970)
+                ])
+            }
             mutate(chatID) { $0.messages.removeAll { ids.contains($0.id) } }
         }
         return forEveryone ? [] : removed
@@ -983,15 +1049,63 @@ final class ChatStore {
 
     func forward(_ messages: [Message], to chatIDs: [Chat.ID]) {
         for chatID in chatIDs {
-            for message in messages where message.canForward {
-                if message.mediaKind == "sticker", let path = message.mediaPath {
-                    sendAttachments([Attachment(url: URL(fileURLWithPath: path), kind: .sticker)], caption: "", to: chatID)
-                } else if message.mediaKind == "image", let path = message.mediaPath {
-                    sendAttachments([Attachment(url: URL(fileURLWithPath: path), kind: .image)], caption: message.caption ?? "", to: chatID)
-                } else {
-                    send(message.text, to: chatID)
-                }
+            guard let i = indexByID[chatID] ?? (chatID.contains("@") ? ensureChat(chatID, name: contacts.first { $0.id == chatID }?.name ?? chatID, isGroup: chatID.hasSuffix("@g.us")) : nil) else { continue }
+            for message in messages.sorted(by: { $0.date < $1.date }) where message.canForward {
+                let tempID = "tmp-" + UUID().uuidString
+                var copy = message
+                copy.id = tempID
+                copy.date = .now
+                copy.isOutgoing = true
+                copy.status = .sending
+                copy.senderJID = nil
+                copy.senderName = nil
+                copy.reactions = nil
+                copy.quoted = nil
+                copy.starred = nil
+                copy.receipts = nil
+                copy.edited = nil
+                copy.played = nil
+                copy.forwarded = true
+                copy.expiration = chats[i].ephemeral
+                if copy.poll != nil { copy.poll?.votes = [:] }
+                chats[i].messages.append(copy)
+                forwardFallbacks[tempID] = (message, chatID)
+                var command: [String: any Sendable] = ["cmd": "forward", "chat": chatID, "id": message.id, "tempId": tempID]
+                if let ephemeral = chats[i].ephemeral { command["expiration"] = ephemeral }
+                bridge?.send(command)
             }
+        }
+        scheduleSave()
+    }
+
+    private func forwardFallback(tempID: String) {
+        guard let (message, chatID) = forwardFallbacks.removeValue(forKey: tempID) else { return }
+        mutate(chatID) { $0.messages.removeAll { $0.id == tempID } }
+        let path = message.hasLocalMedia ? message.mediaPath.map { URL(fileURLWithPath: $0) } : nil
+        let caption = message.caption ?? ""
+        let kind: Attachment.Kind? = switch message.mediaKind {
+        case "image": .image
+        case "sticker": .sticker
+        case "video": .video
+        case "audio": message.isVoiceNote ? .voice : .audio
+        case "document": .document
+        default: nil
+        }
+        if let poll = message.poll {
+            sendPoll(poll.name, options: poll.options, multiple: poll.allowsMultiple, to: chatID)
+        } else if let location = message.location {
+            sendLocation(location, to: chatID)
+        } else if let cards = message.vcards {
+            for card in cards { sendContact(card, to: chatID) }
+        } else if let kind, let path {
+            var item = Attachment(url: path, kind: kind)
+            item.seconds = message.duration
+            item.waveform = message.waveform
+            sendAttachments([item], caption: caption, to: chatID, forwarded: true)
+        } else if message.mediaKind != nil {
+            lastError = "Baixe a mídia antes de encaminhar."
+        } else {
+            send(message.text, to: chatID, forwarded: true)
         }
     }
 
@@ -1216,8 +1330,34 @@ final class ChatStore {
                 chats[i].unreadCount = max(chats[i].unreadCount, event.count ?? 0)
             case "message":
                 if let i = receive(event) { touched.insert(i) }
+            case "forward_missing":
+                if let tempID = event.tempId { forwardFallback(tempID: tempID) }
+            case "number_check":
+                guard let digits = event.text, checkingNumber == digits else { continue }
+                checkingNumber = nil
+                if event.value == true {
+                    openVerified(event.jid ?? digits + "@s.whatsapp.net", digits: digits)
+                } else {
+                    lastError = "O número \(Formatters.phone("+" + digits)) não está no WhatsApp."
+                }
+            case "cleared":
+                guard let jid = event.chat else { continue }
+                let limit = event.timestamp.map { Date(timeIntervalSince1970: $0) } ?? .now
+                mutate(jid) { $0.messages.removeAll { $0.date <= limit && !($0.isStarred) } }
+            case "deleted_for_me":
+                guard let jid = event.chat, let id = event.id else { continue }
+                mutate(jid) { $0.messages.removeAll { $0.id == id } }
             case "sent":
+                if let tempID = event.tempId { forwardFallbacks[tempID] = nil }
                 updateMessage(chat: event.chat, id: event.tempId) {
+                    if let url = event.previewURL, $0.linkPreview == nil {
+                        $0.linkPreview = LinkPreview(
+                            url: url,
+                            title: event.previewTitle ?? "",
+                            description: event.previewDescription ?? "",
+                            thumbnail: event.previewThumb.flatMap { Data(base64Encoded: $0) }
+                        )
+                    }
                     $0.id = event.id ?? $0.id
                     $0.status = max($0.status, .sent)
                     if let raw = event.rawSender, !raw.isEmpty {
@@ -1321,7 +1461,8 @@ final class ChatStore {
             poll: event.poll,
             location: event.location,
             vcards: event.vcards,
-            expiration: event.expiration
+            expiration: event.expiration,
+            forwarded: event.forwarded
         )
         if message.isExpired { return nil }
         if let target = event.pinTarget {

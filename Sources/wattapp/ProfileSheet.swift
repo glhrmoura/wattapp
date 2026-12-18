@@ -13,6 +13,7 @@ struct ProfileSheet: View {
     @State private var editingTopic = false
     @State private var addingMembers = false
     @State private var confirmLeave = false
+    @State private var chooseMute = false
 
     private static let memberPreview = 10
     private let mediaColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 5)
@@ -74,7 +75,7 @@ struct ProfileSheet: View {
             Button("Limpar conversa", role: .destructive) { store.clearMessages(chatID) }
             Button("Cancelar", role: .cancel) {}
         } message: {
-            Text("As mensagens serão removidas apenas deste Mac.")
+            Text("As mensagens serão apagadas deste Mac e dos seus outros aparelhos. As favoritas são mantidas.")
         }
         .sheet(isPresented: $editingName) {
             TextEditSheet(title: "Nome do grupo", initial: chat?.displayTitle ?? "", limit: 100) { store.renameGroup(chatID, to: $0) }
@@ -176,7 +177,15 @@ struct ProfileSheet: View {
                 title: chat.isMuted ? "Reativar" : "Silenciar",
                 icon: chat.isMuted ? "bell.slash.fill" : "bell",
                 active: chat.isMuted
-            ) { store.toggleMute(chatID) }
+            ) {
+                if chat.isMuted { store.unmute(chatID) } else { chooseMute = true }
+            }
+            .confirmationDialog("Silenciar notificações por", isPresented: $chooseMute) {
+                Button("8 horas") { store.mute(chatID, for: 8 * 3600) }
+                Button("1 semana") { store.mute(chatID, for: 7 * 86400) }
+                Button("Sempre") { store.mute(chatID, for: nil) }
+                Button("Cancelar", role: .cancel) {}
+            }
             ProfileAction(
                 title: chat.isPinned ? "Fixada" : "Fixar",
                 icon: chat.isPinned ? "pin.fill" : "pin",

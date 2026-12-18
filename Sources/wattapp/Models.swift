@@ -49,6 +49,7 @@ struct Message: Identifiable, Codable, Hashable {
     var expiration: Int?
     var starred: Bool?
     var receipts: [String: ReceiptMark]?
+    var forwarded: Bool?
 
     var isStarred: Bool { starred ?? false }
 
@@ -83,10 +84,19 @@ struct Message: Identifiable, Codable, Hashable {
 
     static let editWindow: TimeInterval = 15 * 60
 
+    static let revokeWindow: TimeInterval = 60 * 3600
+
+    var hasEditableCaption: Bool { ["image", "video", "document"].contains(mediaKind ?? "") }
+
     var canEdit: Bool {
-        isOutgoing && mediaKind == nil && !id.hasPrefix("tmp-") && !(revoked ?? false)
+        isOutgoing && (mediaKind == nil || hasEditableCaption) && poll == nil && location == nil && vcards == nil
+            && !id.hasPrefix("tmp-") && !(revoked ?? false) && !isSystem
             && status != .failed && Date.now.timeIntervalSince(date) < Self.editWindow
     }
+
+    var editableText: String { mediaKind == nil ? text : (caption ?? "") }
+
+    var withinRevokeWindow: Bool { Date.now.timeIntervalSince(date) < Self.revokeWindow }
 
     var quoteText: String {
         if mediaKind == "sticker" { return "Figurinha" }
@@ -94,14 +104,10 @@ struct Message: Identifiable, Codable, Hashable {
     }
 
     var canForward: Bool {
-        guard !(revoked ?? false), !isViewOnce else { return false }
-        if mediaKind == "image" || mediaKind == "sticker" { return mediaPath != nil }
-        return mediaKind == nil
+        !(revoked ?? false) && !isViewOnce && !isSystem && !(waiting ?? false)
     }
 
-    var isViewOnce: Bool {
-        mediaKind == "view_once" || text.hasSuffix("visualização única · abra no celular")
-    }
+    var isViewOnce: Bool { mediaKind == "view_once" }
 
     var viewOnceTitle: String {
         guard mediaKind != "view_once" else { return text }

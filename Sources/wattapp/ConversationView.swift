@@ -113,7 +113,15 @@ struct ConversationView: View {
                     Menu {
                         Button("Selecionar mensagens") { startSelecting(nil) }
                         Divider()
-                        Button(chat.isMuted ? "Reativar notificações" : "Silenciar notificações") { store.toggleMute(chatID) }
+                        if chat.isMuted {
+                            Button("Reativar notificações") { store.unmute(chatID) }
+                        } else {
+                            Menu("Silenciar notificações") {
+                                Button("8 horas") { store.mute(chatID, for: 8 * 3600) }
+                                Button("1 semana") { store.mute(chatID, for: 7 * 86400) }
+                                Button("Sempre") { store.mute(chatID, for: nil) }
+                            }
+                        }
                         Button(chat.isPinned ? "Desafixar" : "Fixar") { store.togglePin(chatID) }
                         if !chat.isLocked {
                             Button(chat.isArchived ? "Desarquivar" : "Arquivar") { store.toggleArchive(chatID) }
@@ -121,7 +129,7 @@ struct ConversationView: View {
                         Divider()
                         Button("Fechar conversa") { if selecting { stopSelecting() } else { store.select(nil) } }
                             .keyboardShortcut(.escape, modifiers: [])
-                        Button("Limpar conversa", role: .destructive) { store.clearMessages(chatID) }
+                        Button("Limpar conversa", role: .destructive) { store.requestClear(chatID) }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 15, weight: .semibold))
@@ -281,7 +289,9 @@ struct ConversationView: View {
 
     @ViewBuilder
     private var composer: some View {
-        if let chat, let block = store.composerBlock(for: chat) {
+        if let chat, chat.isBlocked {
+            ComposerNotice(text: "Você bloqueou este contato.", action: ("Desbloquear", { store.setBlocked(chatID, false) }))
+        } else if let chat, let block = store.composerBlock(for: chat) {
             ComposerNotice(text: block)
         } else if recorder.isRecording {
             RecordingBar(recorder: recorder, onSend: sendVoice)
@@ -723,7 +733,7 @@ struct ConversationView: View {
     private func startEditing(_ message: Message) {
         if store.editing[chatID] == nil { savedDraft = text }
         store.startEditing(message, in: chatID)
-        text = message.text
+        text = message.editableText
     }
 
     private func editOverlay(_ message: Message, in chat: Chat) -> some View {
@@ -839,7 +849,7 @@ struct ConversationView: View {
 
     private func selectionBar(_ chat: Chat) -> some View {
         let chosen = chat.messages.filter { selected.contains($0.id) }
-        let canRevoke = !chosen.isEmpty && chosen.allSatisfy { $0.isOutgoing && !($0.revoked ?? false) }
+        let canRevoke = !chosen.isEmpty && chosen.allSatisfy { store.canRevoke($0, in: chatID) }
         let canForward = !chosen.isEmpty && chosen.allSatisfy(\.canForward)
         return HStack(spacing: 14) {
             Button(action: stopSelecting) {
@@ -1095,6 +1105,36 @@ struct ForwardSheet: View {
         return all.filter { $0.displayTitle.localizedCaseInsensitiveContains(query) }
     }
 
+    private var otherContacts: [Contact] {
+        let known = Set(store.chats.map(\.id))
+        let digits = query.filter(\.isNumber)
+        return store.contacts.filter { contact in
+            !known.contains(contact.id) && (query.isEmpty || contact.name.localizedCaseInsensitiveContains(query)
+                || (!digits.isEmpty && contact.id.contains(digits)))
+        }
+    }
+
+    private func targetName(_ id: String) -> String {
+        store.chat(id)?.displayTitle ?? store.contacts.first { $0.id == id }?.name ?? id
+    }
+
+    private func row(id: String, name: String, avatar: some View) -> some View {
+        let isOn = targets.contains(id)
+        return HStack(spacing: 12) {
+            SelectionCheck(isOn: isOn)
+            avatar
+            Text(name).lineLimit(1)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isOn { targets.remove(id) } else { targets.insert(id) }
+        }
+        .pointerStyle(.link)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             SheetHeader(title: "Encaminhar mensagem") { dismiss() }
@@ -1111,26 +1151,30 @@ struct ForwardSheet: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(candidates) { chat in
-                        let isOn = targets.contains(chat.id)
-                        HStack(spacing: 12) {
-                            SelectionCheck(isOn: isOn)
-                            AvatarView(name: chat.displayTitle, colorIndex: chat.colorIndex, isGroup: chat.isGroup, size: 36, imagePath: chat.avatarPath, imageID: chat.avatarID)
-                            Text(chat.displayTitle).lineLimit(1)
-                            Spacer()
+                        row(id: chat.id, name: chat.displayTitle, avatar: AvatarView(name: chat.displayTitle, colorIndex: chat.colorIndex, isGroup: chat.isGroup, size: 36, imagePath: chat.avatarPath, imageID: chat.avatarID))
+                    }
+                    if !otherContacts.isEmpty {
+                        Text("Outros contatos")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                            .padding(.bottom, 4)
+                        ForEach(otherContacts) { contact in
+                            row(id: contact.id, name: contact.name, avatar: AvatarView(
+                                name: contact.name,
+                                colorIndex: contact.id.unicodeScalars.reduce(0) { $0 + Int($1.value) },
+                                size: 36,
+                                imagePath: store.avatarPath(for: contact.id)
+                            ))
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 7)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            if isOn { targets.remove(chat.id) } else { targets.insert(chat.id) }
-                        }
-                        .pointerStyle(.link)
                     }
                 }
             }
             Divider()
             HStack {
-                Text(targets.isEmpty ? "Escolha as conversas" : store.chats.filter { targets.contains($0.id) }.map(\.displayTitle).joined(separator: ", "))
+                Text(targets.isEmpty ? "Escolha as conversas" : targets.map(targetName).sorted().joined(separator: ", "))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
@@ -1152,6 +1196,7 @@ struct ForwardSheet: View {
             .padding(12)
         }
         .frame(width: 420, height: 560)
+        .onAppear { store.requestContacts() }
     }
 }
 

@@ -265,7 +265,7 @@ struct ChatMenu: View {
                 store.setBlocked(chat.id, !chat.isBlocked)
             }
         }
-        Button("Limpar conversa", systemImage: "minus.circle") { store.clearMessages(chat.id) }
+        Button("Limpar conversa", systemImage: "minus.circle") { store.requestClear(chat.id) }
         Button("Selecionar conversas", systemImage: "checkmark.circle") { store.startSelecting(with: chat.id) }
         Button("Apagar conversa", systemImage: "trash", role: .destructive) { store.pendingDelete = [chat.id] }
     }

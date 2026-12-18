@@ -338,6 +338,12 @@ struct MessageBubble: View {
                 .foregroundStyle(Palette.avatar(sender.unicodeScalars.reduce(0) { $0 + Int($1.value) }))
                 .padding(.horizontal, isVisual ? 6 : 0)
         }
+        if message.forwarded ?? false, !(message.revoked ?? false) {
+            Label("Encaminhada", systemImage: "arrowshape.turn.up.right.fill")
+                .font(.caption.italic())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, isVisual ? 6 : 0)
+        }
     }
 
     private var visualMediaBody: some View {

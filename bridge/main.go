@@ -63,6 +63,9 @@ type command struct {
 	Waveform     []byte   `json:"waveform"`
 	QuotedID     string   `json:"quotedId"`
 	QuotedChat   string   `json:"quotedChat"`
+	QuotedMedia  string   `json:"quotedMedia"`
+	QuotedThumb  []byte   `json:"quotedThumb"`
+	Forwarded    bool     `json:"forwarded"`
 	QuotedSender string   `json:"quotedSender"`
 	QuotedText   string   `json:"quotedText"`
 	QuotedFromMe bool     `json:"quotedFromMe"`
@@ -960,6 +963,7 @@ func (b *bridge) emitMessage(evt *events.Message, history bool, status ...string
 	media := &mediaInfo{kind: "view_once"}
 	if !evt.IsViewOnce {
 		media = mediaOf(evt.Message)
+		rawStore(evt.Info.ID, evt.Message)
 	}
 	b.emitInfo(evt.Info, text, history, media, evt.Message, status...)
 }
@@ -1291,6 +1295,10 @@ func (b *bridge) handle(raw any) {
 		go b.syncAllSettings()
 	case *events.Archive:
 		b.emitSetting(evt.JID, "archived", evt.Action.GetArchived())
+	case *events.ClearChat:
+		b.handleClearChat(evt)
+	case *events.DeleteForMe:
+		b.handleDeleteForMe(evt)
 	case *events.Star:
 		b.handleStar(evt)
 	case *events.Pin:
@@ -1430,15 +1438,37 @@ func (b *bridge) send(cmd command) {
 			ctx.Expiration = proto.Uint32(cmd.Expiration)
 		}
 	}
-	if ctx != nil {
-		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(cmd.Text), ContextInfo: ctx}}
+	ctx = markForwarded(ctx, cmd)
+	preview := fetchPreview(cmd.Text)
+	if ctx != nil || preview != nil {
+		ext := &waE2E.ExtendedTextMessage{Text: proto.String(cmd.Text), ContextInfo: ctx}
+		if preview != nil {
+			ext.MatchedText = proto.String(preview.url)
+			ext.Title = proto.String(preview.title)
+			ext.Description = proto.String(preview.description)
+			ext.PreviewType = waE2E.ExtendedTextMessage_NONE.Enum()
+			if len(preview.thumb) > 0 {
+				ext.JPEGThumbnail = preview.thumb
+			}
+		}
+		msg = &waE2E.Message{ExtendedTextMessage: ext}
 	}
 	resp, err := b.client.SendMessage(b.ctx, jid, msg)
 	if err != nil {
 		b.emit(outEvent{"type": "send_failed", "tempId": cmd.TempID, "message": err.Error()})
 		return
 	}
-	b.emit(outEvent{"type": "sent", "tempId": cmd.TempID, "id": resp.ID, "chat": cmd.Chat, "timestamp": resp.Timestamp.Unix()})
+	rawStore(resp.ID, msg)
+	out := outEvent{"type": "sent", "tempId": cmd.TempID, "id": resp.ID, "chat": cmd.Chat, "timestamp": resp.Timestamp.Unix()}
+	if preview != nil {
+		out["previewURL"] = preview.url
+		out["previewTitle"] = preview.title
+		out["previewDescription"] = preview.description
+		if len(preview.thumb) > 0 {
+			out["previewThumb"] = preview.thumb
+		}
+	}
+	b.emit(out)
 }
 
 func (b *bridge) replyContext(chat types.JID, cmd command) *waE2E.ContextInfo {
@@ -1456,7 +1486,7 @@ func (b *bridge) replyContext(chat types.JID, cmd command) *waE2E.ContextInfo {
 	info := &waE2E.ContextInfo{
 		StanzaID:      proto.String(cmd.QuotedID),
 		Participant:   proto.String(participant.ToNonAD().String()),
-		QuotedMessage: &waE2E.Message{Conversation: proto.String(cmd.QuotedText)},
+		QuotedMessage: b.quotedContent(cmd),
 	}
 	if cmd.QuotedChat != "" && cmd.QuotedChat != chat.String() {
 		info.RemoteJID = proto.String(cmd.QuotedChat)
@@ -1584,7 +1614,7 @@ func (b *bridge) sendMedia(cmd command) {
 			Caption: optional(cmd.Text), JPEGThumbnail: cmd.Thumb,
 		}}
 	}
-	info := b.replyContext(jid, cmd)
+	info := markForwarded(b.replyContext(jid, cmd), cmd)
 	if cmd.Expiration > 0 {
 		if info == nil {
 			info = &waE2E.ContextInfo{}
@@ -1610,6 +1640,7 @@ func (b *bridge) sendMedia(cmd command) {
 		failed(err)
 		return
 	}
+	rawStore(resp.ID, msg)
 	out := outEvent{"type": "sent", "tempId": cmd.TempID, "id": resp.ID, "chat": cmd.Chat, "timestamp": resp.Timestamp.Unix()}
 	ext := map[string]string{"image": ".jpg", "sticker": ".webp", "voice": ".ogg", "video": ".mp4"}[cmd.Kind]
 	if cmd.Kind == "audio" {
@@ -1645,7 +1676,7 @@ func (b *bridge) edit(cmd command) {
 	if err != nil || cmd.ID == "" || cmd.Text == "" {
 		return
 	}
-	content := &waE2E.Message{Conversation: proto.String(cmd.Text)}
+	content := b.editContent(cmd)
 	if _, err := b.client.SendMessage(b.ctx, chat, b.client.BuildEdit(chat, cmd.ID, content)); err != nil {
 		b.emit(outEvent{"type": "edit_failed", "chat": cmd.Chat, "id": cmd.ID, "message": err.Error()})
 	}
@@ -1654,6 +1685,12 @@ func (b *bridge) edit(cmd command) {
 func (b *bridge) revoke(cmd command) {
 	chat, err := types.ParseJID(cmd.Chat)
 	if err != nil {
+		return
+	}
+	if cmd.ID != "" {
+		if err := b.revokeOne(chat, cmd); err != nil {
+			b.fail("revoke", err)
+		}
 		return
 	}
 	for _, id := range cmd.IDs {
@@ -1835,6 +1872,16 @@ func (b *bridge) dispatch(cmd command) {
 		go b.markPlayed(cmd)
 	case "presence":
 		go b.setPresence(cmd)
+	case "forward":
+		go b.forward(cmd)
+	case "delete_for_me":
+		go b.deleteForMe(cmd)
+	case "clear":
+		go b.clearChat(cmd)
+	case "lock":
+		go b.lockChat(cmd)
+	case "check_number":
+		go b.checkNumber(cmd)
 	case "pair_phone":
 		go b.pairPhone(cmd)
 	case "set_name":
@@ -1931,6 +1978,7 @@ func openBridge(dbPath string, sink func(outEvent)) (*bridge, error) {
 		return nil, err
 	}
 	b.db, _ = sql.Open("sqlite3", dsn+"&mode=ro")
+	openRawStore(dbPath)
 	device, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		b.fail("device", err)

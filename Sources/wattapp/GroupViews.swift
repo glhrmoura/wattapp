@@ -26,11 +26,21 @@ struct SystemNote: View {
 
 struct ComposerNotice: View {
     let text: String
+    var action: (String, () -> Void)?
 
     var body: some View {
-        Text(text)
-            .font(.system(size: 13))
-            .foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+            if let action {
+                Button(action.0, action: action.1)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Palette.accent)
+                    .pointerStyle(.link)
+            }
+        }
             .frame(maxWidth: .infinity)
             .frame(height: 56)
             .background(Palette.bar)

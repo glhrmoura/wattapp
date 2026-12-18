@@ -69,6 +69,9 @@ func (b *bridge) addContent(out outEvent, info types.MessageInfo, msg *waE2E.Mes
 		}
 		out["vcards"] = list
 	}
+	if contextOf(msg).GetIsForwarded() {
+		out["forwarded"] = true
+	}
 	if expiration := contextOf(msg).GetExpiration(); expiration > 0 {
 		out["expiration"] = expiration
 	}
@@ -103,6 +106,7 @@ func (b *bridge) sendBuilt(cmd command, jid types.JID, msg *waE2E.Message, extra
 		b.emit(outEvent{"type": "send_failed", "tempId": cmd.TempID, "message": err.Error()})
 		return
 	}
+	rawStore(resp.ID, msg)
 	out := outEvent{"type": "sent", "tempId": cmd.TempID, "id": resp.ID, "chat": cmd.Chat, "timestamp": resp.Timestamp.Unix()}
 	for k, v := range extra {
 		out[k] = v

@@ -71,6 +71,7 @@ struct BridgeEvent: Decodable {
     var online: Bool?
     var poll: PollData?
     var pinTarget: String?
+    var forwarded: Bool?
     var value: Bool?
     var location: LocationData?
     var vcards: [ContactCard]?

@@ -38,7 +38,7 @@ struct NewChatView: View {
 
     private var typedNumber: String? {
         let digits = query.filter(\.isNumber)
-        guard digits.count >= 10, query.allSatisfy({ $0.isNumber || " +-()".contains($0) }) else { return nil }
+        guard digits.count >= ChatStore.minimumPhoneDigits, query.allSatisfy({ $0.isNumber || " +-()".contains($0) }) else { return nil }
         return digits
     }
 
@@ -60,7 +60,7 @@ struct NewChatView: View {
                         actionRow("Novo grupo", systemImage: "person.3.fill") { showGroup = true }
                     }
                     if let number = typedNumber {
-                        actionRow("Conversar com \(Formatters.phone("+" + number))", systemImage: "message.fill") {
+                        actionRow(store.checkingNumber == number ? "Verificando \(Formatters.phone("+" + number))…" : "Conversar com \(Formatters.phone("+" + number))", systemImage: "message.fill") {
                             store.newChat(phone: number)
                         }
                     }

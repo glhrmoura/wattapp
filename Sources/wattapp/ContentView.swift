@@ -118,6 +118,16 @@ struct ContentView: View {
             }
         }
         .animation(.easeOut(duration: 0.15), value: store.pendingDelete.isEmpty)
+        .confirmationDialog(
+            "Limpar esta conversa?",
+            isPresented: Binding(get: { store.pendingClear != nil }, set: { if !$0 { store.pendingClear = nil } }),
+            presenting: store.pendingClear
+        ) { id in
+            Button("Limpar conversa", role: .destructive) { store.clearMessages(id) }
+            Button("Cancelar", role: .cancel) {}
+        } message: { _ in
+            Text("As mensagens serão apagadas deste Mac e dos seus outros aparelhos. As favoritas são mantidas.")
+        }
         .overlay {
             if let chatID = store.attachmentChatID, let chat = store.chat(chatID) {
                 AttachmentPreview(chat: chat)
