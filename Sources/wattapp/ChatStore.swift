@@ -17,11 +17,21 @@ final class ChatStore {
         didSet { if let lastError { notice = lastError } }
     }
     var notice: String?
+    var presence: [String: PresenceInfo] = [:]
+    var inviteLinks: [String: String] = [:]
+    var typing: [Chat.ID: [String: String]] = [:]
+    @ObservationIgnored private var typingExpiry: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastTypingSent: [Chat.ID: Date] = [:]
+    @ObservationIgnored private var resignObserver: NSObjectProtocol?
     var profileErrors: [String: String] = [:]
     var contactsLoaded = false
     var isComposing = false
     var showLocked = false
     var replyTo: [Chat.ID: Message] = [:]
+    var replyOrigin: [Chat.ID: Chat.ID] = [:]
+    var loadingOlder = Set<Chat.ID>()
+    var pairCode: String?
+    var privacy: [String: String] = [:]
     var editing: [Chat.ID: Message] = [:]
     @ObservationIgnored private var pendingEdits: [Message.ID: (text: String, edited: Bool?)] = [:]
     var isSelecting = false
@@ -55,6 +65,7 @@ final class ChatStore {
     @ObservationIgnored let accountID: String
     @ObservationIgnored var onIdentity: ((String, String) -> Void)?
     @ObservationIgnored var onLoggedOut: (() -> Bool)?
+    @ObservationIgnored var onUnreadChange: (() -> Void)?
     @ObservationIgnored private var deletedKey: String { "deletedChats.\(accountID)" }
     var hasLockedChats: Bool { chats.contains(where: \.isLocked) }
     var contacts: [Contact] = []
@@ -72,6 +83,7 @@ final class ChatStore {
     @ObservationIgnored private var holdsEvents = false
     @ObservationIgnored private var heldEvents: [BridgeEvent] = []
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var activeObserver: NSObjectProtocol?
     private static let immediateEvents: Set<String> = [
         "qr", "qr_timeout", "paired", "connected", "offline_synced", "disconnected", "logged_out", "error"
     ]
@@ -94,6 +106,26 @@ final class ChatStore {
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.bridge?.send(["cmd": "reconnect"]) }
+        }
+        Task { [weak self] in
+            while !Task.isCancelled {
+                self?.pruneExpired()
+                try? await Task.sleep(for: .seconds(60))
+                if self == nil { return }
+            }
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.markSelectedRead()
+                self?.bridge?.send(["cmd": "presence", "value": true])
+            }
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.bridge?.send(["cmd": "presence", "value": false]) }
         }
     }
 
@@ -224,19 +256,202 @@ final class ChatStore {
 
     func shutdown() {
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
         wakeObserver = nil
         persistNow()
         bridge?.stop()
     }
 
+    private func markSelectedRead() {
+        guard let id = selectedChatID, let chat = chat(id) else { return }
+        Notifier.shared.clear(account: accountID, chat: id)
+        sendReadReceipts(for: chat)
+    }
+
+    func reveal(_ id: Chat.ID) {
+        guard let chat = chat(id) else { return }
+        isComposing = false
+        showLocked = chat.isLocked && showLocked
+        showArchived = chat.isArchived
+        if chat.isLocked && !showLocked { return openLocked() }
+        select(id)
+    }
+
     func select(_ id: Chat.ID?) {
         selectedChatID = id
         guard let id, let i = indexByID[id] else { return }
-        if chats[i].isGroup { bridge?.send(["cmd": "members", "chat": id]) }
+        Notifier.shared.clear(account: accountID, chat: id)
+        if chats[i].isGroup { bridge?.send(["cmd": "members", "chat": id]) } else { bridge?.send(["cmd": "subscribe", "chat": id]) }
         if chats[i].unreadCount > 0 {
             chats[i].unreadCount = 0
             sendReadReceipts(for: chats[i])
             scheduleSave()
+        }
+    }
+
+    private func appendOutgoing(_ id: Chat.ID, text: String, _ configure: (inout Message) -> Void) -> (String, Int?)? {
+        guard let i = indexByID[id] else { return nil }
+        let tempID = "tmp-" + UUID().uuidString
+        var message = Message(id: tempID, text: text, date: .now, isOutgoing: true, status: .sending)
+        message.expiration = chats[i].ephemeral
+        configure(&message)
+        chats[i].messages.append(message)
+        scheduleSave()
+        return (tempID, chats[i].ephemeral)
+    }
+
+    func sendPoll(_ question: String, options: [String], multiple: Bool, to id: Chat.ID) {
+        guard let (tempID, ephemeral) = appendOutgoing(id, text: "📊 " + question, {
+            $0.poll = PollData(name: question, options: options, selectable: multiple ? 0 : 1)
+        }) else { return }
+        var command: [String: any Sendable] = ["cmd": "poll_create", "chat": id, "tempId": tempID, "text": question, "ids": options, "value": multiple]
+        if let ephemeral { command["expiration"] = ephemeral }
+        bridge?.send(command)
+    }
+
+    func vote(_ message: Message, options: [String]) {
+        guard let chatID = selectedChatID, let poll = message.poll, !message.id.hasPrefix("tmp-") else { return }
+        let sender = message.isOutgoing ? (poll.rawSender ?? selfJID ?? "") : (poll.rawSender ?? message.senderJID ?? chatID)
+        guard !sender.isEmpty else { return }
+        updateMessage(chat: chatID, id: message.id) { $0.poll?.votes["me"] = options }
+        bridge?.send([
+            "cmd": "poll_vote", "chat": chatID, "text": poll.rawChat ?? chatID, "sender": sender,
+            "fromMe": message.isOutgoing, "id": message.id, "ids": options
+        ])
+    }
+
+    func sendContact(_ card: ContactCard, to id: Chat.ID) {
+        guard let (tempID, ephemeral) = appendOutgoing(id, text: "👤 " + card.name, { $0.vcards = [card] }) else { return }
+        var command: [String: any Sendable] = ["cmd": "send_contact", "chat": id, "tempId": tempID, "text": card.name, "vcard": card.vcard]
+        if let ephemeral { command["expiration"] = ephemeral }
+        bridge?.send(command)
+    }
+
+    func sendLocation(_ location: LocationData, to id: Chat.ID) {
+        guard let (tempID, ephemeral) = appendOutgoing(id, text: "📍 Localização", { $0.location = location }) else { return }
+        var command: [String: any Sendable] = [
+            "cmd": "send_location", "chat": id, "tempId": tempID,
+            "text": location.name ?? "", "lat": location.lat, "lng": location.lng
+        ]
+        if let ephemeral { command["expiration"] = ephemeral }
+        bridge?.send(command)
+    }
+
+    func setEphemeral(_ id: Chat.ID, seconds: Int) {
+        mutate(id) { $0.ephemeral = seconds > 0 ? seconds : nil }
+        bridge?.send(["cmd": "ephemeral", "chat": id, "seconds": seconds])
+    }
+
+    func pruneExpired() {
+        var changed = false
+        for i in chats.indices where chats[i].messages.contains(where: \.isExpired) {
+            chats[i].messages.removeAll(where: \.isExpired)
+            changed = true
+        }
+        if changed { scheduleSave() }
+    }
+
+    func requestContacts() {
+        bridge?.send(["cmd": "contacts"])
+    }
+
+    func createGroup(name: String, members: [String]) {
+        bridge?.send(["cmd": "group_create", "text": name, "ids": members])
+    }
+
+    func updateMembers(_ id: Chat.ID, ids: [String], action: String) {
+        bridge?.send(["cmd": "group_members", "chat": id, "ids": ids, "kind": action])
+    }
+
+    func setGroupSetting(_ id: Chat.ID, kind: String, value: Bool) {
+        if var profile = profiles[id] {
+            if kind == "announce" { profile.announce = value } else { profile.locked = value }
+            profiles[id] = profile
+        }
+        bridge?.send(["cmd": "group_setting", "chat": id, "kind": kind, "value": value])
+    }
+
+    func renameGroup(_ id: Chat.ID, to name: String) {
+        guard !name.isEmpty else { return }
+        mutate(id) { $0.title = name }
+        bridge?.send(["cmd": "group_name", "chat": id, "text": name])
+    }
+
+    func setGroupTopic(_ id: Chat.ID, _ topic: String) {
+        profiles[id]?.description = topic.isEmpty ? nil : topic
+        bridge?.send(["cmd": "group_topic", "chat": id, "text": topic])
+    }
+
+    func setGroupPhoto(_ id: Chat.ID, url: URL) {
+        bridge?.send(["cmd": "group_photo", "chat": id, "path": url.path])
+    }
+
+    func leaveGroup(_ id: Chat.ID) {
+        bridge?.send(["cmd": "group_leave", "chat": id])
+    }
+
+    func requestInvite(_ id: Chat.ID, reset: Bool) {
+        bridge?.send(["cmd": "group_invite", "chat": id, "value": reset])
+    }
+
+    func joinGroup(link: String) {
+        bridge?.send(["cmd": "group_join", "text": link])
+    }
+
+    func composerBlock(for chat: Chat) -> String? {
+        guard chat.isGroup, let profile = profiles[chat.id] else { return nil }
+        if !profile.isMember { return "Você não faz mais parte deste grupo." }
+        if profile.announce && !profile.selfAdmin { return "Somente admins podem enviar mensagens." }
+        return nil
+    }
+
+    func setTyping(_ active: Bool, in id: Chat.ID, recording: Bool = false) {
+        guard isConnected else { return }
+        if active, !recording, let last = lastTypingSent[id], Date.now.timeIntervalSince(last) < 4 { return }
+        if !active && lastTypingSent[id] == nil { return }
+        lastTypingSent[id] = active ? .now : nil
+        bridge?.send(["cmd": "typing", "chat": id, "value": active, "kind": recording ? "audio" : "text"])
+    }
+
+    func statusLine(for chat: Chat) -> String? {
+        if let entries = typing[chat.id], let (sender, status) = entries.first {
+            let action = status == "recording" ? "gravando áudio…" : "digitando…"
+            guard chat.isGroup else { return action }
+            return "\(memberName(sender, in: chat)) está \(action)"
+        }
+        guard !chat.isGroup, !isSelfChat(chat.id), let info = presence[chat.id] else { return nil }
+        if info.online { return "online" }
+        guard let seen = info.lastSeen else { return nil }
+        let time = seen.formatted(date: .omitted, time: .shortened)
+        if Calendar.current.isDateInToday(seen) { return "visto por último hoje às \(time)" }
+        if Calendar.current.isDateInYesterday(seen) { return "visto por último ontem às \(time)" }
+        return "visto por último em \(seen.formatted(.dateTime.day().month(.twoDigits))) às \(time)"
+    }
+
+    func memberName(_ jid: String, in chat: Chat) -> String {
+        if let participant = profiles[chat.id]?.participants.first(where: { $0.id == jid }) {
+            return participant.name.hasPrefix("~") ? String(participant.name.dropFirst()) : participant.name
+        }
+        if let known = chat.messages.last(where: { $0.senderJID == jid && $0.senderName != nil })?.senderName {
+            return known.hasPrefix("~") ? String(known.dropFirst()) : known
+        }
+        if let contact = self.chat(jid), !contact.isGroup { return contact.displayTitle }
+        let user = String(jid.split(separator: "@").first ?? "")
+        return jid.hasSuffix("s.whatsapp.net") ? Formatters.phone("+" + user) : user
+    }
+
+    private func setRemoteTyping(chat: String, sender: String, status: String?) {
+        let key = chat + "|" + sender
+        typingExpiry[key]?.cancel()
+        var entries = typing[chat] ?? [:]
+        entries[sender] = status
+        typing[chat] = entries.isEmpty ? nil : entries
+        guard status != nil else { return }
+        typingExpiry[key] = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled else { return }
+            self?.setRemoteTyping(chat: chat, sender: sender, status: nil)
         }
     }
 
@@ -247,7 +462,78 @@ final class ChatStore {
 
     func reply(to message: Message, in chatID: Chat.ID) {
         guard message.canReply else { return }
+        replyOrigin[chatID] = nil
         replyTo[chatID] = message
+    }
+
+    func replyPrivately(to message: Message, in groupID: Chat.ID) {
+        guard message.canReply, let sender = message.senderJID, let group = chat(groupID) else { return }
+        openChat(jid: sender, name: memberName(sender, in: group))
+        replyTo[sender] = message
+        replyOrigin[sender] = groupID
+    }
+
+    func requestPairCode(phone: String) {
+        pairCode = nil
+        bridge?.send(["cmd": "pair_phone", "text": phone])
+    }
+
+    func setOwnName(_ name: String) {
+        guard !name.isEmpty else { return }
+        selfName = name
+        bridge?.send(["cmd": "set_name", "text": name])
+    }
+
+    func setOwnAbout(_ text: String) {
+        if let jid = selfJID { profiles[jid]?.about = text.isEmpty ? nil : text }
+        bridge?.send(["cmd": "set_about", "text": text])
+    }
+
+    func setOwnPhoto(_ url: URL) {
+        bridge?.send(["cmd": "set_photo", "path": url.path])
+    }
+
+    func requestPrivacy() {
+        bridge?.send(["cmd": "privacy"])
+    }
+
+    func setPrivacy(_ kind: String, _ value: String) {
+        privacy[kind] = value
+        bridge?.send(["cmd": "privacy", "kind": kind, "text": value])
+    }
+
+    func loadOlder(_ chatID: Chat.ID) {
+        guard isConnected, !loadingOlder.contains(chatID),
+              let oldest = chat(chatID)?.messages.first(where: { !$0.id.hasPrefix("tmp-") && !$0.isSystem }) else { return }
+        loadingOlder.insert(chatID)
+        bridge?.send([
+            "cmd": "history", "chat": chatID, "id": oldest.id, "fromMe": oldest.isOutgoing,
+            "seconds": Int(oldest.date.timeIntervalSince1970)
+        ])
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            self?.loadingOlder.remove(chatID)
+        }
+    }
+
+    func togglePin(_ message: Message, in chatID: Chat.ID) {
+        guard !message.id.hasPrefix("tmp-") else { return }
+        let pin = chat(chatID)?.pinnedMessage != message.id
+        mutate(chatID) { $0.pinnedMessage = pin ? message.id : nil }
+        bridge?.send([
+            "cmd": "pin_msg", "chat": chatID, "id": message.id, "value": pin,
+            "fromMe": message.isOutgoing, "sender": message.senderJID ?? ""
+        ])
+    }
+
+    func toggleStar(_ message: Message, in chatID: Chat.ID) {
+        guard !message.id.hasPrefix("tmp-") else { return }
+        let star = !message.isStarred
+        updateMessage(chat: chatID, id: message.id) { $0.starred = star }
+        bridge?.send([
+            "cmd": "star", "chat": chatID, "id": message.id, "value": star,
+            "fromMe": message.isOutgoing, "sender": message.senderJID ?? ""
+        ])
     }
 
     func cancelReply(in chatID: Chat.ID) {
@@ -280,10 +566,12 @@ final class ChatStore {
 
     private func takeQuote(for chatID: Chat.ID) -> QuotedMessage? {
         guard let message = replyTo.removeValue(forKey: chatID) else { return nil }
+        let origin = replyOrigin.removeValue(forKey: chatID)
         let thumbnail: Data? = message.mediaKind == "image"
             ? message.mediaPath.flatMap { ImageCache.shared.image(at: $0) }.flatMap(Self.thumbnailData)
             : nil
         return QuotedMessage(
+            chat: origin,
             id: message.id,
             senderJID: message.senderJID,
             senderName: message.senderName,
@@ -312,7 +600,8 @@ final class ChatStore {
             "quotedId": quote.id,
             "quotedSender": quote.senderJID ?? "",
             "quotedText": quote.text,
-            "quotedFromMe": quote.fromMe
+            "quotedFromMe": quote.fromMe,
+            "quotedChat": quote.chat ?? ""
         ]
     }
 
@@ -334,8 +623,10 @@ final class ChatStore {
         message.mentions = mentionNames.isEmpty ? nil : mentionNames
         chats[i].messages.append(message)
         chats[i].draft = ""
+        chats[i].messages[chats[i].messages.count - 1].expiration = chats[i].ephemeral
         var command: [String: any Sendable] = ["cmd": "send", "chat": id, "text": trimmed, "tempId": tempID]
         if !mentionedJIDs.isEmpty { command["mentions"] = mentionedJIDs }
+        if let ephemeral = chats[i].ephemeral { command["expiration"] = ephemeral }
         bridge?.send(command.merging(Self.quoteFields(quote)) { $1 })
         scheduleSave()
     }
@@ -346,10 +637,12 @@ final class ChatStore {
         let directory = baseURL.appendingPathComponent("outgoing")
         let bridge = bridge
         let firstQuote = takeQuote(for: id)
+        let ephemeral = chats[i].ephemeral
         for (n, item) in items.enumerated() {
             let text = n == 0 ? trimmed : ""
             let quote = n == 0 ? firstQuote : nil
-            let quoteFields = Self.quoteFields(quote)
+            var quoteFields = Self.quoteFields(quote)
+            if let ephemeral { quoteFields["expiration"] = ephemeral }
             let tempID = "tmp-" + UUID().uuidString
             let isImage = item.kind == .image
             let localKind: String? = switch item.kind {
@@ -373,7 +666,8 @@ final class ChatStore {
                 duration: item.seconds,
                 waveform: item.waveform,
                 quoted: quote,
-                isVoice: localKind == "audio" ? item.kind == .voice : nil
+                isVoice: localKind == "audio" ? item.kind == .voice : nil,
+                expiration: ephemeral
             ))
             Task.detached { [weak self] in
                 if let command = await item.command(chat: id, tempID: tempID, caption: text, directory: directory) {
@@ -529,6 +823,18 @@ final class ChatStore {
         guard let value else { return }
         bridge?.send(["cmd": command, "chat": id, "value": value])
     }
+    func selectAdjacent(_ delta: Int) {
+        let list = visibleChats.map(\.id)
+        guard !list.isEmpty else { return }
+        guard let current = selectedChatID, let index = list.firstIndex(of: current) else {
+            select(delta > 0 ? list.first : list.last)
+            return
+        }
+        let next = index + delta
+        guard list.indices.contains(next) else { return }
+        select(list[next])
+    }
+
     func markUnread(_ id: Chat.ID) {
         mutate(id) { $0.unreadCount = max($0.unreadCount, 1) }
         if selectedChatID == id { selectedChatID = nil }
@@ -609,8 +915,20 @@ final class ChatStore {
             "contacts": "Não foi possível carregar os contatos",
             "connect": "Não foi possível conectar ao WhatsApp",
             "logout": "Não foi possível desconectar a conta",
-            "pair": "Não foi possível parear o aparelho"
+            "pair": "Não foi possível parear o aparelho",
+            "pair_phone": "Não foi possível gerar o código. Confira o número com DDI e DDD",
+            "profile_edit": "Não foi possível atualizar seu perfil",
+            "privacy": "Não foi possível alterar a privacidade",
+            "pin_msg": "Não foi possível fixar a mensagem",
+            "star": "Não foi possível favoritar a mensagem",
+            "poll": "Não foi possível registrar o voto",
+            "ephemeral": "Não foi possível alterar as mensagens temporárias",
+            "history": "Não foi possível pedir mensagens anteriores ao celular",
+            "group": "Não foi possível alterar o grupo",
+            "group_invite": "Não foi possível obter o link de convite",
+            "group_join": "Não foi possível entrar no grupo pelo link"
         ]
+        if context == "group_members" { return "Não foi possível alterar estes membros:" + raw[raw.index(after: colon)...] }
         if ["mark_read", "played"].contains(context) { return nil }
         return labels[context] ?? raw
     }
@@ -692,8 +1010,54 @@ final class ChatStore {
             switch event.type {
             case "qr":
                 if let code = event.code { connection = .waitingQR(code) }
+            case "pair_code":
+                pairCode = event.code
+            case "privacy_all":
+                privacy = event.mentions ?? [:]
             case "qr_timeout":
+                pairCode = nil
                 startBridge()
+            case "presence":
+                guard let jid = event.jid else { continue }
+                presence[jid] = PresenceInfo(
+                    online: event.online ?? false,
+                    lastSeen: event.timestamp.map { Date(timeIntervalSince1970: $0) } ?? presence[jid]?.lastSeen
+                )
+            case "typing":
+                guard let chat = event.chat, let sender = event.sender else { continue }
+                setRemoteTyping(chat: chat, sender: sender, status: event.status == "paused" ? nil : event.status)
+            case "star":
+                updateMessage(chat: event.chat, id: event.id) { $0.starred = event.value ?? false }
+            case "receipt_detail":
+                guard let chat = event.chat, let i = indexByID[chat], let ids = event.ids, let reader = event.sender else { continue }
+                let set = Set(ids)
+                let at = Date(timeIntervalSince1970: event.timestamp ?? Date.now.timeIntervalSince1970)
+                for m in chats[i].messages.indices where chats[i].messages[m].isOutgoing && set.contains(chats[i].messages[m].id) {
+                    var mark = chats[i].messages[m].receipts?[reader] ?? ReceiptMark()
+                    if mark.delivered == nil { mark.delivered = at }
+                    if event.status == "read" || event.status == "played", mark.read == nil { mark.read = at }
+                    if event.status == "played", mark.played == nil { mark.played = at }
+                    chats[i].messages[m].receipts = (chats[i].messages[m].receipts ?? [:]).merging([reader: mark]) { $1 }
+                }
+            case "poll_vote":
+                guard let chat = event.chat, let id = event.id, let voter = event.sender, let hashes = event.ids else { continue }
+                updateMessage(chat: chat, id: id) { message in
+                    guard let options = message.poll?.options else { return }
+                    message.poll?.votes[voter] = PollData.names(forHashes: hashes, options: options)
+                }
+            case "invite":
+                guard let jid = event.jid, let link = event.text else { continue }
+                inviteLinks[jid] = link
+            case "group_created":
+                guard let jid = event.jid else { continue }
+                let i = ensureChat(jid, name: event.name ?? jid, isGroup: true)
+                chats[i].isArchived = false
+                isComposing = false
+                showArchived = false
+                select(jid)
+            case "ephemeral":
+                guard let jid = event.chat, let i = indexByID[jid] else { continue }
+                chats[i].ephemeral = (event.seconds ?? 0) > 0 ? event.seconds : nil
             case "privacy":
                 guard let enabled = event.readReceipts else { continue }
                 readReceipts = enabled
@@ -708,6 +1072,8 @@ final class ChatStore {
                 lastError = nil
                 if let jid = event.jid { onIdentity?(jid, event.name ?? "") }
                 if isComposing { bridge?.send(["cmd": "contacts"]) }
+                bridge?.send(["cmd": "presence", "value": NSApp.isActive])
+                if let selected = selectedChatID, !selected.hasSuffix("@g.us") { bridge?.send(["cmd": "subscribe", "chat": selected]) }
                 for chat in chats {
                     bridge?.send(["cmd": "resolve", "chat": chat.id])
                     requestAvatar(chat)
@@ -777,8 +1143,15 @@ final class ChatStore {
                         let x = a.name.hasPrefix("~"), y = b.name.hasPrefix("~")
                         if x != y { return !x }
                         return a.name.localizedStandardCompare(b.name) == .orderedAscending
-                    }
+                    },
+                    announce: event.announce ?? false,
+                    locked: event.locked ?? false,
+                    selfAdmin: event.selfAdmin ?? false,
+                    isMember: event.member ?? !jid.hasSuffix("@g.us")
                 )
+                if jid.hasSuffix("@g.us"), let i = indexByID[jid] {
+                    chats[i].ephemeral = (event.seconds ?? 0) > 0 ? event.seconds : nil
+                }
             case "deleted":
                 guard let jid = event.jid else { continue }
                 removeChats([jid])
@@ -847,6 +1220,10 @@ final class ChatStore {
                 updateMessage(chat: event.chat, id: event.tempId) {
                     $0.id = event.id ?? $0.id
                     $0.status = max($0.status, .sent)
+                    if let raw = event.rawSender, !raw.isEmpty {
+                        $0.poll?.rawSender = raw
+                        $0.poll?.rawChat = event.rawChat
+                    }
                     if let path = event.path, !path.isEmpty, ["image", "sticker", "audio", "video"].contains($0.mediaKind ?? "") { $0.mediaPath = path }
                 }
             case "send_failed":
@@ -897,6 +1274,9 @@ final class ChatStore {
             if chats[i].messages[m].downloadToken == nil, let token = event.download { chats[i].messages[m].downloadToken = token }
             if chats[i].messages[m].mentions == nil, let mentions = event.mentions { chats[i].messages[m].mentions = mentions }
             if chats[i].messages[m].isVoice == nil, event.media == "audio", let ptt = event.ptt { chats[i].messages[m].isVoice = ptt }
+            if chats[i].messages[m].poll == nil, let poll = event.poll { chats[i].messages[m].poll = poll }
+            if chats[i].messages[m].location == nil, let location = event.location { chats[i].messages[m].location = location }
+            if chats[i].messages[m].vcards == nil, let vcards = event.vcards { chats[i].messages[m].vcards = vcards }
             return nil
         }
         let message = Message(
@@ -936,23 +1316,53 @@ final class ChatStore {
             waiting: event.waiting,
             isVoice: event.media == "audio" ? (event.ptt ?? true) : nil,
             downloadToken: event.download,
-            mentions: event.mentions
+            mentions: event.mentions,
+            system: event.system,
+            poll: event.poll,
+            location: event.location,
+            vcards: event.vcards,
+            expiration: event.expiration
         )
+        if message.isExpired { return nil }
+        if let target = event.pinTarget {
+            if event.pinned ?? true {
+                chats[i].pinnedMessage = target
+            } else if chats[i].pinnedMessage == target {
+                chats[i].pinnedMessage = nil
+            }
+        }
         if let m = existing {
             chats[i].messages[m] = message
             return nil
         }
+        if !fromMe && !message.isSystem { setRemoteTyping(chat: jid, sender: event.sender ?? jid, status: nil) }
         let outOfOrder = (chats[i].messages.last?.date ?? .distantPast) > message.date
         chats[i].messages.append(message)
         let isLive = !(event.history ?? false)
         if isLive && !fromMe {
-            if selectedChatID == jid {
+            if selectedChatID == jid && NSApp.isActive {
                 sendReadReceipts(ids: [id], chat: jid, sender: event.sender, isGroup: chats[i].isGroup)
             } else {
-                chats[i].unreadCount += 1
+                if selectedChatID != jid { chats[i].unreadCount += 1 }
+                notify(chats[i], message: message)
             }
         }
         return outOfOrder ? i : nil
+    }
+
+    private func notify(_ chat: Chat, message: Message) {
+        guard isSynced, !holdsEvents, !chat.isMuted, !(message.revoked ?? false) else { return }
+        if chat.isLocked {
+            Notifier.shared.post(account: accountID, chat: chat.id, title: "WattApp", subtitle: nil, body: "Nova mensagem")
+            return
+        }
+        let body = message.isViewOnce ? message.viewOnceTitle : message.displayText
+        if chat.isGroup {
+            let sender = (message.senderName ?? "").hasPrefix("~") ? String(message.senderName!.dropFirst()) : (message.senderName ?? "")
+            Notifier.shared.post(account: accountID, chat: chat.id, title: chat.displayTitle, subtitle: sender, body: body)
+        } else {
+            Notifier.shared.post(account: accountID, chat: chat.id, title: chat.displayTitle, subtitle: nil, body: body)
+        }
     }
 
     private func applyOwnRead(at i: Int, ids: Set<String>, timestamp: Double?) {
@@ -1119,6 +1529,7 @@ final class ChatStore {
     }
 
     private func scheduleSave() {
+        onUnreadChange?()
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))

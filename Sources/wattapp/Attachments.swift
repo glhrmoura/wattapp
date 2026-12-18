@@ -199,16 +199,21 @@ struct AttachmentMenu: View {
     @Environment(\.colorScheme) private var scheme
     var onFiles: () -> Void
     var onMedia: () -> Void
+    var onAudio: () -> Void
+    var onPoll: () -> Void
+    var onContact: () -> Void
+    var onLocation: () -> Void
 
-    private let columns = Array(repeating: GridItem(.fixed(78), spacing: 12), count: 4)
+    private let columns = Array(repeating: GridItem(.fixed(78), spacing: 12), count: 3)
 
     var body: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 18) {
             item("Arquivo", symbol: "folder.fill", color: Color(red: 0.31, green: 0.62, blue: 0.91), action: onFiles)
             item("Fotos e vídeos", symbol: "photo.fill.on.rectangle.fill", color: Color(red: 0.33, green: 0.6, blue: 0.98), action: onMedia)
-            item("Enquete", symbol: "text.alignleft", color: Color(red: 1, green: 0.73, blue: 0.22), action: nil)
-            item("Evento", symbol: "calendar", color: Color(red: 0.86, green: 0.2, blue: 0.27), action: nil)
-            item("Contato", symbol: "person.crop.circle", color: Color(red: 0.98, green: 0.45, blue: 0.25), action: nil)
+            item("Áudio", symbol: "headphones", color: Color(red: 0.98, green: 0.55, blue: 0.2), action: onAudio)
+            item("Enquete", symbol: "text.alignleft", color: Color(red: 1, green: 0.73, blue: 0.22), action: onPoll)
+            item("Contato", symbol: "person.crop.circle", color: Color(red: 0.3, green: 0.75, blue: 0.95), action: onContact)
+            item("Localização", symbol: "mappin.circle.fill", color: Color(red: 0.2, green: 0.78, blue: 0.45), action: onLocation)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 18)

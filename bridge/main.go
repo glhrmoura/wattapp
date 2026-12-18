@@ -62,10 +62,15 @@ type command struct {
 	Seconds      uint32   `json:"seconds"`
 	Waveform     []byte   `json:"waveform"`
 	QuotedID     string   `json:"quotedId"`
+	QuotedChat   string   `json:"quotedChat"`
 	QuotedSender string   `json:"quotedSender"`
 	QuotedText   string   `json:"quotedText"`
 	QuotedFromMe bool     `json:"quotedFromMe"`
 	Mentions     []string `json:"mentions"`
+	VCard        string   `json:"vcard"`
+	Lat          float64  `json:"lat"`
+	Lng          float64  `json:"lng"`
+	Expiration   uint32   `json:"expiration"`
 }
 
 type bridge struct {
@@ -646,6 +651,13 @@ func (b *bridge) emitProfile(raw string) {
 			return
 		}
 		event["description"] = info.Topic
+		event["announce"] = info.IsAnnounce
+		event["locked"] = info.IsLocked
+		if info.IsEphemeral {
+			event["seconds"] = info.DisappearingTimer
+		} else {
+			event["seconds"] = 0
+		}
 		if !info.GroupCreated.IsZero() {
 			event["created"] = info.GroupCreated.Unix()
 		}
@@ -667,6 +679,10 @@ func (b *bridge) emitProfile(raw string) {
 				member = p.PhoneNumber.ToNonAD()
 			}
 			self := member.User == b.selfUser
+			if self {
+				event["member"] = true
+				event["selfAdmin"] = p.IsAdmin || p.IsSuperAdmin
+			}
 			name := "Você"
 			if !self {
 				name = b.memberName(member, p.DisplayName)
@@ -916,6 +932,13 @@ func (b *bridge) emitMessage(evt *events.Message, history bool, status ...string
 		b.emit(outEvent{"type": "reaction", "chat": chat.String(), "id": r.GetKey().GetID(), "sender": b.senderOf(evt.Info).String(), "fromMe": evt.Info.IsFromMe, "text": r.GetText()})
 		return
 	}
+	if evt.Message.GetPollUpdateMessage() != nil {
+		go b.emitPollVote(evt)
+		return
+	}
+	if p := evt.Message.GetProtocolMessage(); p != nil && p.GetType() == waE2E.ProtocolMessage_EPHEMERAL_SETTING {
+		b.emit(outEvent{"type": "ephemeral", "chat": chat.String(), "seconds": p.GetEphemeralExpiration()})
+	}
 	if p := evt.Message.GetProtocolMessage(); p != nil && p.GetType() == waE2E.ProtocolMessage_REVOKE {
 		b.emit(outEvent{"type": "revoked", "chat": chat.String(), "id": p.GetKey().GetID(), "fromMe": evt.Info.IsFromMe})
 		return
@@ -1092,6 +1115,8 @@ func (b *bridge) emitInfo(info types.MessageInfo, text string, history bool, med
 		}
 	}
 	b.addQuote(out, chat, msg)
+	b.addContent(out, info, msg)
+	b.addSystemContent(out, info, msg)
 	if mentions := b.mentionsOf(msg); len(mentions) > 0 {
 		out["mentions"] = mentions
 	}
@@ -1180,12 +1205,38 @@ func (b *bridge) handle(raw any) {
 					b.emitMessage(parsed, true, historyStatus(msgs[i].GetMessage().GetStatus()))
 				}
 			}
+			if exp := conv.GetEphemeralExpiration(); exp > 0 {
+				b.emit(outEvent{"type": "ephemeral", "chat": chat.String(), "seconds": exp})
+			}
 			if conv.GetUnreadCount() > 0 {
 				b.emit(outEvent{"type": "unread", "chat": chat.String(), "count": conv.GetUnreadCount()})
 			}
 		}
 	case *events.MediaRetry:
 		go b.handleMediaRetry(evt)
+	case *events.GroupInfo:
+		go b.handleGroupInfo(evt)
+	case *events.JoinedGroup:
+		go b.handleJoinedGroup(evt)
+	case *events.Presence:
+		out := outEvent{"type": "presence", "jid": b.canonical(evt.From).String(), "online": !evt.Unavailable}
+		if !evt.LastSeen.IsZero() {
+			out["timestamp"] = evt.LastSeen.Unix()
+		}
+		b.emit(out)
+	case *events.ChatPresence:
+		chat := b.canonical(evt.Chat)
+		if ignored(chat) {
+			break
+		}
+		state := "paused"
+		if evt.State == types.ChatPresenceComposing {
+			state = "composing"
+			if evt.Media == types.ChatPresenceMediaAudio {
+				state = "recording"
+			}
+		}
+		b.emit(outEvent{"type": "typing", "chat": chat.String(), "sender": b.canonical(evt.Sender).String(), "status": state})
 	case *events.Receipt:
 		status := ""
 		switch evt.Type {
@@ -1197,6 +1248,9 @@ func (b *bridge) handle(raw any) {
 			status = "played"
 		case types.ReceiptTypePlayedSelf:
 			status = "read"
+		}
+		if status != "" && !evt.IsFromMe && evt.Type != types.ReceiptTypeReadSelf && evt.Type != types.ReceiptTypePlayedSelf {
+			b.receiptDetail(evt, status)
 		}
 		if status != "" && evt.IsGroup && !evt.IsFromMe && evt.Type != types.ReceiptTypeReadSelf {
 			go b.groupReceipt(evt, status)
@@ -1237,6 +1291,8 @@ func (b *bridge) handle(raw any) {
 		go b.syncAllSettings()
 	case *events.Archive:
 		b.emitSetting(evt.JID, "archived", evt.Action.GetArchived())
+	case *events.Star:
+		b.handleStar(evt)
 	case *events.Pin:
 		b.emitSetting(evt.JID, "pinned", evt.Action.GetPinned())
 	case *events.AppState:
@@ -1365,11 +1421,14 @@ func (b *bridge) send(cmd command) {
 	}
 	msg := &waE2E.Message{Conversation: proto.String(cmd.Text)}
 	ctx := b.replyContext(jid, cmd)
-	if len(cmd.Mentions) > 0 {
+	if len(cmd.Mentions) > 0 || cmd.Expiration > 0 {
 		if ctx == nil {
 			ctx = &waE2E.ContextInfo{}
 		}
 		ctx.MentionedJID = cmd.Mentions
+		if cmd.Expiration > 0 {
+			ctx.Expiration = proto.Uint32(cmd.Expiration)
+		}
 	}
 	if ctx != nil {
 		msg = &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{Text: proto.String(cmd.Text), ContextInfo: ctx}}
@@ -1394,11 +1453,15 @@ func (b *bridge) replyContext(chat types.JID, cmd command) *waE2E.ContextInfo {
 	} else if parsed, err := types.ParseJID(cmd.QuotedSender); err == nil && parsed.User != "" {
 		participant = parsed
 	}
-	return &waE2E.ContextInfo{
+	info := &waE2E.ContextInfo{
 		StanzaID:      proto.String(cmd.QuotedID),
 		Participant:   proto.String(participant.ToNonAD().String()),
 		QuotedMessage: &waE2E.Message{Conversation: proto.String(cmd.QuotedText)},
 	}
+	if cmd.QuotedChat != "" && cmd.QuotedChat != chat.String() {
+		info.RemoteJID = proto.String(cmd.QuotedChat)
+	}
+	return info
 }
 
 func stickerData(data []byte) ([]byte, bool, uint32, uint32, error) {
@@ -1521,18 +1584,25 @@ func (b *bridge) sendMedia(cmd command) {
 			Caption: optional(cmd.Text), JPEGThumbnail: cmd.Thumb,
 		}}
 	}
-	if ctx := b.replyContext(jid, cmd); ctx != nil {
+	info := b.replyContext(jid, cmd)
+	if cmd.Expiration > 0 {
+		if info == nil {
+			info = &waE2E.ContextInfo{}
+		}
+		info.Expiration = proto.Uint32(cmd.Expiration)
+	}
+	if info != nil {
 		switch {
 		case msg.ImageMessage != nil:
-			msg.ImageMessage.ContextInfo = ctx
+			msg.ImageMessage.ContextInfo = info
 		case msg.VideoMessage != nil:
-			msg.VideoMessage.ContextInfo = ctx
+			msg.VideoMessage.ContextInfo = info
 		case msg.StickerMessage != nil:
-			msg.StickerMessage.ContextInfo = ctx
+			msg.StickerMessage.ContextInfo = info
 		case msg.AudioMessage != nil:
-			msg.AudioMessage.ContextInfo = ctx
+			msg.AudioMessage.ContextInfo = info
 		case msg.DocumentMessage != nil:
-			msg.DocumentMessage.ContextInfo = ctx
+			msg.DocumentMessage.ContextInfo = info
 		}
 	}
 	resp, err := b.client.SendMessage(b.ctx, jid, msg)
@@ -1607,6 +1677,40 @@ func (b *bridge) markRead(cmd command) {
 	if err := b.client.MarkRead(b.ctx, cmd.IDs, time.Now(), chat, sender); err != nil {
 		b.fail("mark_read", err)
 	}
+}
+
+func (b *bridge) setPresence(cmd command) {
+	state := types.PresenceUnavailable
+	if cmd.Value {
+		state = types.PresenceAvailable
+	}
+	if b.client.Store.PushName == "" {
+		return
+	}
+	b.client.SendPresence(b.ctx, state)
+}
+
+func (b *bridge) subscribe(cmd command) {
+	jid, err := types.ParseJID(cmd.Chat)
+	if err != nil || jid.Server != types.DefaultUserServer {
+		return
+	}
+	b.client.SubscribePresence(b.ctx, jid)
+}
+
+func (b *bridge) typing(cmd command) {
+	jid, err := types.ParseJID(cmd.Chat)
+	if err != nil {
+		return
+	}
+	state, media := types.ChatPresencePaused, types.ChatPresenceMediaText
+	if cmd.Value {
+		state = types.ChatPresenceComposing
+		if cmd.Kind == "audio" {
+			media = types.ChatPresenceMediaAudio
+		}
+	}
+	b.client.SendChatPresence(b.ctx, jid, state, media)
 }
 
 func (b *bridge) markPlayed(cmd command) {
@@ -1729,6 +1833,46 @@ func (b *bridge) dispatch(cmd command) {
 		go b.markRead(cmd)
 	case "played":
 		go b.markPlayed(cmd)
+	case "presence":
+		go b.setPresence(cmd)
+	case "pair_phone":
+		go b.pairPhone(cmd)
+	case "set_name":
+		go b.setOwnName(cmd)
+	case "set_about":
+		go b.setOwnAbout(cmd)
+	case "set_photo":
+		go b.setOwnPhoto(cmd)
+	case "privacy":
+		go b.privacy(cmd)
+	case "history":
+		go b.requestHistory(cmd)
+	case "pin_msg":
+		go b.pinMessage(cmd)
+	case "star":
+		go b.starMessage(cmd)
+	case "poll_create":
+		go b.createPoll(cmd)
+	case "poll_vote":
+		go b.votePoll(cmd)
+	case "send_contact":
+		go b.sendContact(cmd)
+	case "send_location":
+		go b.sendLocation(cmd)
+	case "ephemeral":
+		go b.setEphemeral(cmd)
+	case "group_create":
+		go b.createGroup(cmd)
+	case "group_name", "group_topic", "group_setting", "group_leave", "group_photo", "group_members":
+		go b.updateGroup(cmd)
+	case "group_invite":
+		go b.groupInvite(cmd)
+	case "group_join":
+		go b.joinGroup(cmd)
+	case "subscribe":
+		go b.subscribe(cmd)
+	case "typing":
+		go b.typing(cmd)
 	case "download":
 		go b.downloadToken(cmd.Text)
 	case "delete":

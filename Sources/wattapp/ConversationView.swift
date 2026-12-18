@@ -25,12 +25,20 @@ struct ConversationView: View {
     @State private var savedDraft = ""
     @State private var showProfile = false
     @State private var mentionPicks: [String: String] = [:]
+    @State private var richSheet: RichSheet?
+    @State private var infoMessage: Message?
+    @State private var searching = false
+    @State private var searchQuery = ""
+    @State private var matchIndex = 0
+    @State private var scrollTarget: Message.ID?
+    @FocusState private var searchFocused: Bool
 
     private var chat: Chat? { store.chat(chatID) }
 
     var body: some View {
         if let chat {
             VStack(spacing: 0) {
+                if searching { searchBar(chat) }
                 messages(chat)
                     .overlay(alignment: .bottom) {
                         if !undoable.isEmpty {
@@ -73,6 +81,15 @@ struct ConversationView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     HStack(spacing: 0) {
+                    Button { toggleSearch() } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15))
+                            .frame(width: 40, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut("f", modifiers: .command)
+                    .help("Pesquisar na conversa (⌘F)")
                     Menu {
                         Button("Chamada de voz", systemImage: "phone") {}
                             .disabled(true)
@@ -142,7 +159,23 @@ struct ConversationView: View {
             }
             .onChange(of: composerFocused) { _, focused in pasteMonitor.enabled = focused }
             .onChange(of: text) { _, newValue in
-                if store.editing[chatID] == nil { store.updateDraft(newValue, for: chatID) }
+                guard store.editing[chatID] == nil else { return }
+                store.updateDraft(newValue, for: chatID)
+                store.setTyping(!newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, in: chatID)
+            }
+            .onDisappear { store.setTyping(false, in: chatID) }
+            .sheet(item: $infoMessage) { message in
+                MessageInfoSheet(chatID: chatID, messageID: message.id)
+            }
+            .sheet(item: $richSheet) { sheet in
+                switch sheet {
+                case .poll: PollComposerSheet(chatID: chatID)
+                case .contact: ContactShareSheet(chatID: chatID)
+                case .location: LocationShareSheet(chatID: chatID)
+                }
+            }
+            .onChange(of: recorder.isRecording) { _, recording in
+                store.setTyping(recording, in: chatID, recording: true)
             }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
@@ -170,6 +203,30 @@ struct ConversationView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 2) {
+                    if !chat.messages.isEmpty {
+                        Button {
+                            store.loadOlder(chat.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if store.loadingOlder.contains(chat.id) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Pedindo mensagens ao celular…")
+                                } else {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                    Text("Carregar mensagens anteriores")
+                                }
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(.bar))
+                        }
+                        .buttonStyle(.plain)
+                        .pointerStyle(.link)
+                        .disabled(store.loadingOlder.contains(chat.id) || !store.isConnected)
+                        .padding(.top, chat.pinnedMessage == nil ? 8 : 48)
+                        .padding(.bottom, 4)
+                    }
                     if chat.messages.isEmpty {
                         DayChip(date: .now)
                         EncryptionNotice(isSelf: store.isSelfChat(chat.id))
@@ -185,7 +242,11 @@ struct ConversationView: View {
                                 .padding(.bottom, 10)
                         }
                         let next = index + 1 < chat.messages.count ? chat.messages[index + 1] : nil
-                        messageRow(message, previous: previous, next: next, chat: chat, proxy: proxy)
+                        if message.isSystem {
+                            SystemNote(text: message.text).id(message.id)
+                        } else {
+                            messageRow(message, previous: previous, next: next, chat: chat, proxy: proxy)
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -200,6 +261,18 @@ struct ConversationView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { growDown = false }
             }
             .background(Wallpaper())
+            .overlay(alignment: .top) {
+                if let pinned = chat.pinnedMessage, let message = chat.messages.first(where: { $0.id == pinned }) {
+                    PinnedBanner(message: message, senderName: message.isOutgoing ? "Você" : store.memberName(message.senderJID ?? chat.id, in: chat)) {
+                        jump(to: pinned, proxy: proxy)
+                    } onUnpin: {
+                        store.togglePin(message, in: chat.id)
+                    }
+                }
+            }
+            .onChange(of: scrollTarget) { _, id in
+                if let id { jump(to: id, proxy: proxy) }
+            }
             .onChange(of: chat.messages.count) {
                 withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(chat.messages.last?.id, anchor: .bottom) }
             }
@@ -208,7 +281,9 @@ struct ConversationView: View {
 
     @ViewBuilder
     private var composer: some View {
-        if recorder.isRecording {
+        if let chat, let block = store.composerBlock(for: chat) {
+            ComposerNotice(text: block)
+        } else if recorder.isRecording {
             RecordingBar(recorder: recorder, onSend: sendVoice)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -284,7 +359,11 @@ struct ConversationView: View {
                 .popover(isPresented: $showAttachMenu, arrowEdge: .top) {
                     AttachmentMenu(
                         onFiles: { pick(types: [.item]) { Attachment(url: $0, kind: .document) } },
-                        onMedia: { pick(types: [.image, .movie], Attachment.media) }
+                        onMedia: { pick(types: [.image, .movie], Attachment.media) },
+                        onAudio: { pick(types: [.audio]) { Attachment(url: $0, kind: .audio) } },
+                        onPoll: { openRich(.poll) },
+                        onContact: { openRich(.contact) },
+                        onLocation: { openRich(.location) }
                     )
                 }
             TextField("Digite uma mensagem", text: $text, axis: .vertical)
@@ -412,6 +491,67 @@ struct ConversationView: View {
         )
     }
 
+    private func searchMatches(_ chat: Chat) -> [Message.ID] {
+        let query = searchQuery.trimmingCharacters(in: .whitespaces)
+        guard !query.isEmpty else { return [] }
+        return chat.messages.reversed().filter { message in
+            !message.isSystem && !(message.revoked ?? false)
+                && (message.displayText.localizedStandardContains(query) || (message.caption ?? "").localizedStandardContains(query))
+        }.map(\.id)
+    }
+
+    private func toggleSearch() {
+        searching.toggle()
+        searchQuery = ""
+        matchIndex = 0
+        if searching { DispatchQueue.main.async { searchFocused = true } }
+    }
+
+    private func step(_ delta: Int, in matches: [Message.ID]) {
+        guard !matches.isEmpty else { return }
+        matchIndex = (matchIndex + delta + matches.count) % matches.count
+        scrollTarget = nil
+        DispatchQueue.main.async { scrollTarget = matches[matchIndex] }
+    }
+
+    private func searchBar(_ chat: Chat) -> some View {
+        let matches = searchMatches(chat)
+        return HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Pesquisar mensagens", text: $searchQuery)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .onSubmit { step(1, in: matches) }
+                .onChange(of: searchQuery) {
+                    matchIndex = -1
+                    step(1, in: searchMatches(chat))
+                }
+                .onExitCommand { toggleSearch() }
+            if !searchQuery.isEmpty {
+                Text(matches.isEmpty ? "Nenhum resultado" : "\(matchIndex + 1) de \(matches.count)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Button { step(1, in: matches) } label: { Image(systemName: "chevron.up") }
+                .buttonStyle(.plain)
+                .disabled(matches.isEmpty)
+                .help("Anterior")
+            Button { step(-1, in: matches) } label: { Image(systemName: "chevron.down") }
+                .buttonStyle(.plain)
+                .disabled(matches.isEmpty)
+                .help("Próxima")
+            Button("Fechar") { toggleSearch() }
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.accent)
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Palette.bar)
+        .overlay(alignment: .bottom) { Divider() }
+    }
+
     private func jump(to id: Message.ID, proxy: ScrollViewProxy) {
         guard chat?.messages.contains(where: { $0.id == id }) == true else { return }
         withAnimation(.easeOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
@@ -502,6 +642,22 @@ struct ConversationView: View {
             if !selecting, let actions = actions(for: message) {
                 if let reply = actions.reply {
                     Button("Responder", systemImage: "arrowshape.turn.up.left", action: reply)
+                }
+                if chat.isGroup, !message.isOutgoing, message.canReply, message.senderJID != nil {
+                    Button("Responder em particular", systemImage: "arrowshape.turn.up.left.circle") {
+                        store.replyPrivately(to: message, in: chatID)
+                    }
+                }
+                if message.canReply {
+                    Button(message.isStarred ? "Desfavoritar" : "Favoritar", systemImage: message.isStarred ? "star.slash" : "star") {
+                        store.toggleStar(message, in: chatID)
+                    }
+                    Button(chat.pinnedMessage == message.id ? "Desafixar" : "Fixar", systemImage: chat.pinnedMessage == message.id ? "pin.slash" : "pin") {
+                        store.togglePin(message, in: chatID)
+                    }
+                }
+                if message.isOutgoing, message.canReply {
+                    Button("Dados da mensagem", systemImage: "info.circle") { infoMessage = message }
                 }
                 Button("Copiar", systemImage: "doc.on.doc", action: actions.copy)
                 if let edit = actions.edit {
@@ -738,6 +894,11 @@ struct ConversationView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Palette.bar)
+    }
+
+    private func openRich(_ sheet: RichSheet) {
+        showAttachMenu = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { richSheet = sheet }
     }
 
     private func pick(types: [UTType], _ make: @escaping (URL) -> Attachment) {
@@ -999,7 +1160,7 @@ struct ConversationHeader: View {
     let chat: Chat
 
     private var isSelf: Bool { store.isSelfChat(chat.id) }
-    private var subtitle: String { isSelf ? "Mensagens para mim" : chat.subtitle }
+    private var subtitle: String { isSelf ? "Mensagens para mim" : (store.statusLine(for: chat) ?? chat.subtitle) }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1085,4 +1246,10 @@ struct DayChip: View {
             )
             .padding(.vertical, 8)
     }
+}
+
+enum RichSheet: String, Identifiable {
+    case poll, contact, location
+
+    var id: String { rawValue }
 }

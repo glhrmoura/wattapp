@@ -42,6 +42,22 @@ struct Message: Identifiable, Codable, Hashable {
     var downloading: Bool?
     var played: Bool?
     var mentions: [String: String]?
+    var system: Bool?
+    var poll: PollData?
+    var location: LocationData?
+    var vcards: [ContactCard]?
+    var expiration: Int?
+    var starred: Bool?
+    var receipts: [String: ReceiptMark]?
+
+    var isStarred: Bool { starred ?? false }
+
+    var isExpired: Bool {
+        guard let expiration, expiration > 0 else { return false }
+        return date.addingTimeInterval(TimeInterval(expiration)) < .now
+    }
+
+    var isSystem: Bool { system ?? false }
 
     var isVoiceNote: Bool { isVoice ?? true }
 
@@ -63,7 +79,7 @@ struct Message: Identifiable, Codable, Hashable {
         return result
     }
 
-    var canReply: Bool { !id.hasPrefix("tmp-") && !(revoked ?? false) }
+    var canReply: Bool { !id.hasPrefix("tmp-") && !(revoked ?? false) && !isSystem }
 
     static let editWindow: TimeInterval = 15 * 60
 
@@ -95,7 +111,14 @@ struct Message: Identifiable, Codable, Hashable {
     }
 }
 
+struct ReceiptMark: Codable, Hashable {
+    var delivered: Date?
+    var read: Date?
+    var played: Date?
+}
+
 struct QuotedMessage: Codable, Hashable {
+    var chat: String?
     var id: String
     var senderJID: String?
     var senderName: String?
@@ -129,6 +152,8 @@ struct Chat: Identifiable, Codable, Hashable {
     var isBlocked: Bool { blocked ?? false }
     var locked: Bool?
     var members: [String]?
+    var ephemeral: Int?
+    var pinnedMessage: String?
     var isLocked: Bool {
         get { locked ?? false }
         set { locked = newValue }
@@ -160,6 +185,11 @@ struct Chat: Identifiable, Codable, Hashable {
     }
 }
 
+struct PresenceInfo: Hashable {
+    var online: Bool
+    var lastSeen: Date?
+}
+
 struct ChatProfile: Hashable {
     struct Participant: Identifiable, Hashable {
         let id: String
@@ -174,6 +204,12 @@ struct ChatProfile: Hashable {
     var created: Date?
     var owner: String?
     var participants: [Participant] = []
+    var announce = false
+    var locked = false
+    var selfAdmin = false
+    var isMember = true
+
+    var canEditInfo: Bool { isMember && (selfAdmin || !locked) }
 }
 
 struct Contact: Identifiable, Hashable {

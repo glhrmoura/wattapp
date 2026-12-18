@@ -35,6 +35,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocationUsageDescription</key><string>O WattApp usa sua localização apenas quando você escolhe enviá-la numa conversa.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>O WattApp usa sua localização apenas quando você escolhe enviá-la numa conversa.</string>
   <key>NSMicrophoneUsageDescription</key><string>O WattApp usa o microfone para gravar mensagens de voz.</string>
 </dict>
 </plist>

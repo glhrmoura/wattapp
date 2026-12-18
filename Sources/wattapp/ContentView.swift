@@ -5,6 +5,7 @@ struct ContentView: View {
 
     @Environment(AccountManager.self) private var accounts
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
     @State private var windowSize: CGSize = .zero
 
     private var needsLogin: Bool { store.needsLogin }
@@ -150,6 +151,7 @@ struct ContentView: View {
         }
         .background(WindowBackground())
         .onChange(of: accentTheme, initial: true) { _, value in AccentState.shared.apply(theme: value) }
+        .onAppear { Notifier.shared.openWindow = { [openWindow] in openWindow(id: "main") } }
         .onReceive(NotificationCenter.default.publisher(for: .wattappNewChat)) { _ in
             if !needsLogin { store.startComposing() }
         }

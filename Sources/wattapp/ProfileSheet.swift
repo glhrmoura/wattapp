@@ -9,6 +9,10 @@ struct ProfileSheet: View {
     @State private var confirmClear = false
     @State private var confirmDelete = false
     @State private var copied = false
+    @State private var editingName = false
+    @State private var editingTopic = false
+    @State private var addingMembers = false
+    @State private var confirmLeave = false
 
     private static let memberPreview = 10
     private let mediaColumns = Array(repeating: GridItem(.flexible(), spacing: 6), count: 5)
@@ -32,9 +36,25 @@ struct ProfileSheet: View {
                         } else {
                             contactInfo(chat)
                         }
+                        if !isSelf, chat.isGroup ? profile?.canEditInfo == true : true {
+                            SettingsGroup(title: "Mensagens temporárias", subtitle: "Novas mensagens somem da conversa depois do tempo escolhido.") {
+                                Picker("Duração", selection: Binding(
+                                    get: { EphemeralOption(rawValue: chat.ephemeral ?? 0) ?? .off },
+                                    set: { store.setEphemeral(chatID, seconds: $0.rawValue) }
+                                )) {
+                                    ForEach(EphemeralOption.allCases) { Text($0.title).tag($0) }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .padding(12)
+                            }
+                        }
                         media(chat)
                         if chat.isGroup {
                             members(chat)
+                            if let profile, profile.selfAdmin {
+                                GroupAdminSection(chatID: chatID, profile: profile)
+                            }
                         }
                         dangerZone(chat)
                     }
@@ -56,6 +76,19 @@ struct ProfileSheet: View {
         } message: {
             Text("As mensagens serão removidas apenas deste Mac.")
         }
+        .sheet(isPresented: $editingName) {
+            TextEditSheet(title: "Nome do grupo", initial: chat?.displayTitle ?? "", limit: 100) { store.renameGroup(chatID, to: $0) }
+        }
+        .sheet(isPresented: $editingTopic) {
+            TextEditSheet(title: "Descrição do grupo", initial: profile?.description ?? "", multiline: true, limit: 2048) { store.setGroupTopic(chatID, $0) }
+        }
+        .sheet(isPresented: $addingMembers) { AddMembersSheet(chatID: chatID) }
+        .confirmationDialog("Sair deste grupo?", isPresented: $confirmLeave) {
+            Button("Sair do grupo", role: .destructive) { store.leaveGroup(chatID) }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("Você não vai mais receber mensagens deste grupo.")
+        }
         .confirmationDialog("Apagar esta conversa?", isPresented: $confirmDelete) {
             Button("Apagar conversa", role: .destructive) {
                 dismiss()
@@ -76,12 +109,39 @@ struct ProfileSheet: View {
                 imageID: chat.avatarID
             )
             .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            .overlay(alignment: .bottomTrailing) {
+                if chat.isGroup, profile?.canEditInfo == true {
+                    Button {
+                        GroupPhoto.pick { store.setGroupPhoto(chatID, url: $0) }
+                    } label: {
+                        Image(systemName: "camera.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.black)
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(Palette.accent))
+                    }
+                    .buttonStyle(.plain)
+                    .pointerStyle(.link)
+                    .help("Mudar foto do grupo")
+                }
+            }
             .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
             .padding(.bottom, 4)
-            Text(isSelf ? chat.displayTitle + " (Você)" : chat.displayTitle)
-                .font(.system(size: 21, weight: .bold))
-                .multilineTextAlignment(.center)
-                .textSelection(.enabled)
+            HStack(spacing: 6) {
+                Text(isSelf ? chat.displayTitle + " (Você)" : chat.displayTitle)
+                    .font(.system(size: 21, weight: .bold))
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                if chat.isGroup, profile?.canEditInfo == true {
+                    Button { editingName = true } label: {
+                        Image(systemName: "pencil").font(.system(size: 13, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Palette.accent)
+                    .pointerStyle(.link)
+                    .help("Mudar nome do grupo")
+                }
+            }
             heroSubtitle(chat)
                 .font(.system(size: 13))
         }
@@ -144,6 +204,13 @@ struct ProfileSheet: View {
     private var groupInfo: some View {
         SettingsGroup(title: "Descrição") {
             VStack(alignment: .leading, spacing: 8) {
+                if let profile, profile.canEditInfo {
+                    Button(profile.description == nil ? "Adicionar descrição" : "Editar descrição") { editingTopic = true }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Palette.accent)
+                        .pointerStyle(.link)
+                }
                 if let profile {
                     if let description = profile.description {
                         Text(description)
@@ -272,12 +339,48 @@ struct ProfileSheet: View {
                     .padding(.vertical, 12)
             } else {
                 LazyVStack(spacing: 0) {
+                    if profile?.selfAdmin == true {
+                        Button { addingMembers = true } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "person.badge.plus")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.black)
+                                    .frame(width: 36, height: 36)
+                                    .background(Circle().fill(Palette.accent))
+                                Text("Adicionar membros").font(.system(size: 13, weight: .medium))
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .pointerStyle(.link)
+                        Divider().padding(.leading, 62)
+                    }
                     ForEach(Array(visible.enumerated()), id: \.element.id) { index, member in
                         if index > 0 { Divider().padding(.leading, 62) }
                         MemberRow(member: member) {
                             guard !member.isSelf else { return }
                             dismiss()
                             store.openChat(jid: member.id, name: member.name.hasPrefix("~") ? String(member.name.dropFirst()) : member.name)
+                        }
+                        .contextMenu {
+                            if !member.isSelf {
+                                Button("Conversar com \(member.name.hasPrefix("~") ? String(member.name.dropFirst()) : member.name)") {
+                                    dismiss()
+                                    store.openChat(jid: member.id, name: member.name.hasPrefix("~") ? String(member.name.dropFirst()) : member.name)
+                                }
+                                if profile?.selfAdmin == true {
+                                    Divider()
+                                    Button(member.isAdmin ? "Remover como admin" : "Promover a admin") {
+                                        store.updateMembers(chatID, ids: [member.id], action: member.isAdmin ? "demote" : "promote")
+                                    }
+                                    Button("Remover do grupo", role: .destructive) {
+                                        store.updateMembers(chatID, ids: [member.id], action: "remove")
+                                    }
+                                }
+                            }
                         }
                     }
                     if participants.count > Self.memberPreview {
@@ -314,6 +417,10 @@ struct ProfileSheet: View {
                         title: chat.isBlocked ? "Desbloquear \(chat.displayTitle)" : "Bloquear \(chat.displayTitle)",
                         icon: chat.isBlocked ? "hand.raised.slash" : "hand.raised"
                     ) { store.setBlocked(chatID, !chat.isBlocked) }
+                    Divider().padding(.leading, 56)
+                }
+                if chat.isGroup, profile?.isMember == true {
+                    DangerRow(title: "Sair do grupo", icon: "rectangle.portrait.and.arrow.right") { confirmLeave = true }
                     Divider().padding(.leading, 56)
                 }
                 DangerRow(title: "Limpar conversa", icon: "eraser") { confirmClear = true }

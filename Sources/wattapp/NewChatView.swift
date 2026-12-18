@@ -3,7 +3,13 @@ import SwiftUI
 struct NewChatView: View {
     @Environment(ChatStore.self) private var store
     @State private var query = ""
+    @State private var showGroup = false
     @FocusState private var searchFocused: Bool
+
+    private var inviteLink: String? {
+        let text = query.trimmingCharacters(in: .whitespaces)
+        return text.contains("chat.whatsapp.com/") ? text : nil
+    }
 
     private var filtered: [Contact] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -44,6 +50,15 @@ struct NewChatView: View {
                 .padding(.bottom, 8)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
+                    if let link = inviteLink {
+                        actionRow("Entrar no grupo pelo link", systemImage: "link") {
+                            store.joinGroup(link: link)
+                            query = ""
+                        }
+                    }
+                    if query.isEmpty {
+                        actionRow("Novo grupo", systemImage: "person.3.fill") { showGroup = true }
+                    }
                     if let number = typedNumber {
                         actionRow("Conversar com \(Formatters.phone("+" + number))", systemImage: "message.fill") {
                             store.newChat(phone: number)
@@ -89,6 +104,7 @@ struct NewChatView: View {
         }
         .onAppear { searchFocused = true }
         .onExitCommand { store.isComposing = false }
+        .sheet(isPresented: $showGroup) { GroupCreateSheet() }
         .toolbar {
             ToolbarItem {
                 Text("Nova conversa")

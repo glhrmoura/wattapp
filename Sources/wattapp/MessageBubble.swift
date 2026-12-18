@@ -300,6 +300,15 @@ struct MessageBubble: View {
                 if let caption = message.caption { textBody(caption) }
             } else if message.revoked ?? false {
                 revokedBody
+            } else if let poll = message.poll {
+                PollBody(message: message, poll: poll)
+                timestamp.frame(maxWidth: .infinity, alignment: .trailing)
+            } else if let location = message.location {
+                LocationBody(location: location)
+                timestamp.frame(maxWidth: .infinity, alignment: .trailing)
+            } else if let cards = message.vcards, !cards.isEmpty {
+                ContactCardBody(cards: cards)
+                timestamp.frame(maxWidth: .infinity, alignment: .trailing)
             } else if isVideo || isPendingImage {
                 visualMediaBody
                 if let caption = message.caption { textBody(caption) }
@@ -500,7 +509,7 @@ struct MessageBubble: View {
     }
 
     private func textBody(_ text: String, fill: Bool = false) -> some View {
-        let padding = "\u{200B}" + String(repeating: "\u{2007}", count: (message.isOutgoing ? 8 : 6) + (isEdited ? 6 : 0))
+        let padding = "\u{200B}" + String(repeating: "\u{2007}", count: (message.isOutgoing ? 8 : 6) + (isEdited ? 6 : 0) + (message.isStarred ? 2 : 0))
         let short = expanded ? nil : RichText.truncated(text)
         let shown = short ?? text
         return ZStack(alignment: .bottomTrailing) {
@@ -533,6 +542,11 @@ struct MessageBubble: View {
             if isEdited {
                 Text("Editada")
                     .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if message.isStarred {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 8))
                     .foregroundStyle(.secondary)
             }
             Text(message.date.formatted(date: .omitted, time: .shortened))

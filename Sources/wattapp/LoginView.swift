@@ -3,6 +3,8 @@ import CoreImage.CIFilterBuiltins
 
 struct LoginView: View {
     @Environment(ChatStore.self) private var store
+    @State private var usePhone = false
+    @State private var phone = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -11,11 +13,24 @@ struct LoginView: View {
                 instructions
                     .frame(maxWidth: 400, alignment: .leading)
                 VStack(spacing: 16) {
-                    qrArea
-                        .frame(width: 264, height: 264)
-                    Text("O código é atualizado automaticamente")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
+                    if usePhone {
+                        phoneArea
+                            .frame(width: 264, height: 264)
+                    } else {
+                        qrArea
+                            .frame(width: 264, height: 264)
+                        Text("O código é atualizado automaticamente")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Button(usePhone ? "Entrar com QR code" : "Entrar com número de telefone") {
+                        usePhone.toggle()
+                        store.pairCode = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Palette.accent)
+                    .pointerStyle(.link)
                 }
             }
             .padding(.horizontal, 56)
@@ -63,6 +78,51 @@ struct LoginView: View {
                 step(4, Text("Aponte o celular para esta tela para escanear o código"))
             }
         }
+    }
+
+    @ViewBuilder
+    private var phoneArea: some View {
+        VStack(spacing: 14) {
+            if let code = store.pairCode {
+                Text("Digite este código no celular")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                Text(code.count == 8 ? code.prefix(4) + "-" + code.suffix(4) : code)
+                    .font(.system(size: 34, weight: .semibold, design: .monospaced))
+                    .textSelection(.enabled)
+                Text("No WhatsApp do celular: Aparelhos conectados › Conectar aparelho › Conectar com número de telefone.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Número com DDI e DDD")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                TextField("+55 11 91234-5678", text: $phone)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 15))
+                    .onSubmit(requestCode)
+                Button("Gerar código", action: requestCode)
+                    .buttonStyle(.borderedProminent)
+                    .tint(Palette.accent)
+                    .disabled(phone.filter(\.isNumber).count < 10 || !isWaitingForLogin)
+                if !isWaitingForLogin {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
+        .padding(18)
+    }
+
+    private var isWaitingForLogin: Bool {
+        if case .waitingQR = store.connection { return true }
+        return false
+    }
+
+    private func requestCode() {
+        guard phone.filter(\.isNumber).count >= 10 else { return }
+        store.requestPairCode(phone: phone)
     }
 
     @ViewBuilder

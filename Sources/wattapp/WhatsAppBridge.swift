@@ -68,6 +68,19 @@ struct BridgeEvent: Decodable {
     var readReceipts: Bool?
     var waiting: Bool?
     var ptt: Bool?
+    var online: Bool?
+    var poll: PollData?
+    var pinTarget: String?
+    var value: Bool?
+    var location: LocationData?
+    var vcards: [ContactCard]?
+    var expiration: Int?
+    var rawSender: String?
+    var rawChat: String?
+    var system: Bool?
+    var announce: Bool?
+    var selfAdmin: Bool?
+    var member: Bool?
     var download: String?
     var mentions: [String: String]?
 }

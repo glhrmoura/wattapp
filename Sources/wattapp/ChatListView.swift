@@ -406,6 +406,7 @@ struct SelectionBar: View {
 }
 
 struct ChatRow: View {
+    @Environment(ChatStore.self) private var store: ChatStore?
     let chat: Chat
     var isSelected = false
     var selecting = false
@@ -497,7 +498,12 @@ struct ChatRow: View {
 
     @ViewBuilder
     private var preview: some View {
-        if !chat.draft.isEmpty {
+        if let typing = store?.typing[chat.id] != nil ? store?.statusLine(for: chat) : nil {
+            Text(typing)
+                .font(.system(size: 14))
+                .foregroundStyle(Palette.accent)
+                .lineLimit(1)
+        } else if !chat.draft.isEmpty {
             (Text("Rascunho: ").foregroundStyle(.red) + Text(chat.draft).foregroundStyle(.secondary))
                 .font(.system(size: 14))
                 .lineLimit(1)

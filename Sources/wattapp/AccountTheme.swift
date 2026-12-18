@@ -233,18 +233,24 @@ struct InlineColorPicker: View {
 }
 
 enum SettingsSection: String, CaseIterable, Identifiable {
+    case profile
+    case privacy
     case visual
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .profile: "Perfil"
+        case .privacy: "Privacidade"
         case .visual: "Visual"
         }
     }
 
     var icon: String {
         switch self {
+        case .profile: "person.crop.circle.fill"
+        case .privacy: "lock.fill"
         case .visual: "paintpalette.fill"
         }
     }
@@ -270,6 +276,14 @@ struct SettingsSheet: View {
             .padding(.bottom, 16)
             Divider()
             switch section {
+            case .profile:
+                if let store = accounts.store(for: account.id) {
+                    ProfileSettings().environment(store)
+                }
+            case .privacy:
+                if let store = accounts.store(for: account.id) {
+                    PrivacySettings().environment(store)
+                }
             case .visual:
                 VisualSettings(account: account)
             }

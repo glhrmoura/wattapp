@@ -8,9 +8,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         ToolbarCursor.shared.install()
+        Notifier.shared.setup()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ notification: Notification) {
         onTerminate?()
@@ -24,14 +25,20 @@ struct WattApp: App {
     @State private var confirmLogout = false
 
     var body: some Scene {
-        WindowGroup("WattApp") {
+        Window("WattApp", id: "main") {
             ContentView()
                 .id(accounts.currentID)
                 .environment(accounts)
                 .environment(accounts.current)
                 .frame(minWidth: 820, minHeight: 540)
                 .tint(Palette.accent)
-                .onAppear { delegate.onTerminate = { [accounts] in accounts.shutdown() } }
+                .onAppear {
+                    delegate.onTerminate = { [accounts] in accounts.shutdown() }
+                    Notifier.shared.onOpen = { [accounts] account, chat in
+                        accounts.switchTo(account)
+                        accounts.store(for: account)?.reveal(chat)
+                    }
+                }
                 .confirmationDialog("Desconectar esta conta?", isPresented: $confirmLogout) {
                     Button("Desconectar", role: .destructive) { accounts.current.logout() }
                 } message: {
@@ -50,6 +57,35 @@ struct WattApp: App {
                     NotificationCenter.default.post(name: .wattappNewChat, object: nil)
                 }
                 .keyboardShortcut("n")
+            }
+            CommandMenu("Conversa") {
+                let store = accounts.current
+                let selected = store.selectedChatID.flatMap { store.chat($0) }
+                Button("Próxima conversa") { store.selectAdjacent(1) }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                Button("Conversa anterior") { store.selectAdjacent(-1) }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                Divider()
+                Button(selected?.isArchived == true ? "Desarquivar" : "Arquivar") {
+                    if let id = selected?.id { store.toggleArchive(id) }
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(selected == nil || selected?.isLocked == true)
+                Button(selected?.isMuted == true ? "Reativar notificações" : "Silenciar") {
+                    if let id = selected?.id { store.toggleMute(id) }
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(selected == nil)
+                Button("Marcar como não lida") {
+                    if let id = selected?.id { store.markUnread(id) }
+                }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
+                .disabled(selected == nil)
+                Button(selected?.isPinned == true ? "Desafixar" : "Fixar") {
+                    if let id = selected?.id { store.togglePin(id) }
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(selected == nil)
             }
             CommandMenu("Conta") {
                 ForEach(Array(accounts.accounts.enumerated()), id: \.element.id) { index, account in

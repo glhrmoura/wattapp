@@ -107,6 +107,10 @@ final class AccountManager {
         return store.unreadTotal > 0 || store.archivedUnreadCount > 0 || store.lockedUnreadCount > 0
     }
 
+    func updateBadge() {
+        Notifier.setBadge(stores.values.filter(\.isSynced).reduce(0) { $0 + $1.unreadTotal })
+    }
+
     func shutdown() {
         for store in stores.values { store.shutdown() }
     }
@@ -135,6 +139,7 @@ final class AccountManager {
         store.onIdentity = { [weak self] jid, name in
             self?.updateIdentity(id, jid: jid, name: name)
         }
+        store.onUnreadChange = { [weak self] in self?.updateBadge() }
         store.onLoggedOut = { [weak self] in
             guard let self, self.accounts.count > 1 else { return false }
             Task { @MainActor in self.remove(id) }
