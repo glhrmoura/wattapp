@@ -184,40 +184,108 @@ private struct PollVotesView: View {
 
 struct LocationBody: View {
     let location: LocationData
+    let timestamp: AnyView
+    @Environment(\.colorScheme) private var scheme
+    @State private var snapshot: NSImage?
+    @State private var hovering = false
+
+    private let size = CGSize(width: 300, height: 170)
+    private var hasDetails: Bool {
+        (location.live ?? false) || !(location.name ?? "").isEmpty || !(location.address ?? "").isEmpty
+    }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            map
+            if hasDetails {
+                VStack(alignment: .leading, spacing: 2) {
+                    if location.live ?? false {
+                        Label("Localização em tempo real", systemImage: "location.fill")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    if let name = location.name, !name.isEmpty {
+                        Text(name).font(.system(size: 14, weight: .medium)).lineLimit(2)
+                    }
+                    if let address = location.address, !address.isEmpty {
+                        Text(address).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    timestamp.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .padding(.horizontal, 6)
+                .padding(.top, 6)
+                .padding(.bottom, 1)
+            }
+        }
+        .frame(width: size.width, alignment: .leading)
+        .task(id: "\(location.lat),\(location.lng),\(scheme == .dark)") { await loadSnapshot() }
+    }
+
+    private var map: some View {
         Button {
             if let url = location.mapsURL { NSWorkspace.shared.open(url) }
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                Map(initialPosition: .region(MKCoordinateRegion(
-                    center: CLLocationCoordinate2D(latitude: location.lat, longitude: location.lng),
-                    latitudinalMeters: 600,
-                    longitudinalMeters: 600
-                ))) {
-                    Marker(location.name ?? "", coordinate: CLLocationCoordinate2D(latitude: location.lat, longitude: location.lng))
-                        .tint(.red)
+            ZStack {
+                Color.primary.opacity(0.08)
+                if let snapshot {
+                    Image(nsImage: snapshot)
+                        .resizable()
+                        .scaledToFill()
+                        .transition(.opacity)
+                } else {
+                    ProgressView().controlSize(.small)
                 }
-                .allowsHitTesting(false)
-                .frame(width: 280, height: 150)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                if location.live ?? false {
-                    Label("Localização em tempo real", systemImage: "location.fill")
-                        .font(.system(size: 12, weight: .medium))
-                }
-                if let name = location.name, !name.isEmpty {
-                    Text(name).font(.system(size: 13, weight: .medium)).lineLimit(2)
-                }
-                if let address = location.address, !address.isEmpty {
-                    Text(address).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                Image(systemName: "mappin.circle.fill")
+                    .font(.system(size: 30))
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, Color(red: 0.92, green: 0.26, blue: 0.27))
+                    .shadow(color: .black.opacity(0.35), radius: 3, y: 2)
+                    .offset(y: -12)
+            }
+            .frame(width: size.width, height: size.height)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(alignment: .bottomTrailing) {
+                if !hasDetails {
+                    timestamp
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(.black.opacity(0.45)))
+                        .environment(\.colorScheme, .dark)
+                        .padding(6)
                 }
             }
-            .frame(width: 280, alignment: .leading)
+            .brightness(hovering ? -0.04 : 0)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .pointerStyle(.link)
+        .onHover { hovering = $0 }
+        .handCursor()
         .help("Abrir no Mapas")
     }
+
+    private func loadSnapshot() async {
+        let key = "\(location.lat),\(location.lng),\(scheme == .dark)" as NSString
+        if let cached = LocationSnapshots.cache.object(forKey: key) {
+            snapshot = cached
+            return
+        }
+        let options = MKMapSnapshotter.Options()
+        options.region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: location.lat, longitude: location.lng),
+            latitudinalMeters: 500,
+            longitudinalMeters: 500
+        )
+        options.size = size
+        options.showsBuildings = true
+        options.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        guard let result = try? await MKMapSnapshotter(options: options).start() else { return }
+        LocationSnapshots.cache.setObject(result.image, forKey: key)
+        withAnimation(.easeOut(duration: 0.2)) { snapshot = result.image }
+    }
+}
+
+@MainActor
+enum LocationSnapshots {
+    static let cache = NSCache<NSString, NSImage>()
 }
 
 struct ContactCardBody: View {
@@ -384,7 +452,7 @@ struct LocationShareSheet: View {
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 if let location = fetcher.location {
-                    LocationBody(location: LocationData(lat: location.coordinate.latitude, lng: location.coordinate.longitude))
+                    LocationBody(location: LocationData(lat: location.coordinate.latitude, lng: location.coordinate.longitude), timestamp: AnyView(EmptyView()))
                         .frame(maxWidth: .infinity)
                     TextField("Nome do local (opcional)", text: $name).textFieldStyle(.roundedBorder)
                     Text("Precisão de \(Int(location.horizontalAccuracy)) m")
