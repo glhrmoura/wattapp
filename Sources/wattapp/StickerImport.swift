@@ -28,6 +28,10 @@ enum StickerImport {
     }
 
     static func fromLink(_ text: String) async throws -> URL {
+        try save(try await download(text))
+    }
+
+    static func download(_ text: String) async throws -> Data {
         guard let link = link(from: text) else { throw Failure.invalidLink }
         var (data, response) = try await fetch(giphyMedia(link) ?? link)
         if !isImage(data) {
@@ -37,15 +41,16 @@ enum StickerImport {
             (data, response) = try await fetch(giphyMedia(image) ?? image)
         }
         guard isImage(data) else { throw Failure.notImage }
-        return try save(data)
+        return data
     }
 
-    static func fromFile(_ url: URL) -> URL? {
+    @MainActor
+    static func fromFile(_ url: URL, fill: Bool = false) -> URL? {
         guard let data = try? Data(contentsOf: url) else { return nil }
-        if isGIF(data) {
-            return try? write(data, ext: "gif")
+        if isGIF(data) || isWebP(data) {
+            return try? write(data, ext: isGIF(data) ? "gif" : "webp")
         }
-        return StickerGrid.renderSticker(from: url)
+        return StickerGrid.renderSticker(from: url, fill: fill)
     }
 
     private static func save(_ data: Data) throws -> URL {
@@ -114,7 +119,7 @@ enum StickerImport {
         data.count > 6 && data.prefix(3) == Data("GIF".utf8)
     }
 
-    private static func isWebP(_ data: Data) -> Bool {
+    static func isWebP(_ data: Data) -> Bool {
         data.count > 12 && data.prefix(4) == Data("RIFF".utf8) && data[8..<12] == Data("WEBP".utf8)
     }
 
