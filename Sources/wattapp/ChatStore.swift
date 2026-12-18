@@ -27,6 +27,16 @@ final class ChatStore {
     var contactsLoaded = false
     var isComposing = false
     var showLocked = false
+    var showChannels = false
+    var showStatus = false
+    var statuses: [StatusUpdate] = []
+    var statusViewer: StatusCursor?
+    var mutedStatus: Set<String> = []
+    var showFollowChannel = false
+    var followingChannel = false
+    var showStatusComposer = false
+    @ObservationIgnored var statusOrder: [String] = []
+    @ObservationIgnored var viewedChannelMessages = Set<String>()
     var replyTo: [Chat.ID: Message] = [:]
     var replyOrigin: [Chat.ID: Chat.ID] = [:]
     var loadingOlder = Set<Chat.ID>()
@@ -79,8 +89,8 @@ final class ChatStore {
     @ObservationIgnored private var requestedAvatars = Set<String>()
     @ObservationIgnored private var requestedChatAvatars = Set<String>()
 
-    @ObservationIgnored private var bridge: WhatsAppBridge?
-    @ObservationIgnored private var indexByID: [String: Int] = [:]
+    @ObservationIgnored var bridge: WhatsAppBridge?
+    @ObservationIgnored var indexByID: [String: Int] = [:]
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var settleTask: Task<Void, Never>?
     private(set) var isSynced = false
@@ -93,6 +103,7 @@ final class ChatStore {
     ]
     @ObservationIgnored let baseURL: URL
     @ObservationIgnored private var cacheURL: URL { baseURL.appendingPathComponent("wa-chats.json") }
+    @ObservationIgnored var statusURL: URL { baseURL.appendingPathComponent("wa-status.json") }
     @ObservationIgnored private var databaseURL: URL { baseURL.appendingPathComponent("whatsapp.db") }
 
     init(accountID: String, directory: URL) {
@@ -103,6 +114,7 @@ final class ChatStore {
         readReceipts = UserDefaults.standard.object(forKey: "readReceipts.\(accountID)") as? Bool ?? true
         hasSession = Self.hasPairedDevice(at: baseURL.appendingPathComponent("whatsapp.db").path)
         loadCache()
+        loadStatuses()
         holdsEvents = hasSession
         startBridge()
         settle(after: .seconds(hasSession ? 20 : 0))
@@ -160,7 +172,7 @@ final class ChatStore {
     }
 
     var unreadTotal: Int {
-        chats.filter { !$0.isMuted && !$0.isArchived && !$0.isLocked && $0.unreadCount > 0 }.count
+        chats.filter { !$0.isChannel && !$0.isMuted && !$0.isArchived && !$0.isLocked && $0.unreadCount > 0 }.count
     }
 
     var hasSession = true
@@ -198,14 +210,19 @@ final class ChatStore {
         return false
     }
 
-    var archivedCount: Int { chats.filter { $0.isArchived && !$0.isLocked }.count }
-    var archivedUnreadCount: Int { chats.filter { $0.isArchived && !$0.isLocked && $0.unreadCount > 0 }.count }
-    var lockedUnreadCount: Int { chats.filter { $0.isLocked && $0.unreadCount > 0 }.count }
+    var archivedCount: Int { chats.filter { $0.isArchived && !$0.isLocked && !$0.isChannel }.count }
+    var archivedUnreadCount: Int { chats.filter { $0.isArchived && !$0.isLocked && !$0.isChannel && $0.unreadCount > 0 }.count }
+    var lockedUnreadCount: Int { chats.filter { $0.isLocked && !$0.isChannel && $0.unreadCount > 0 }.count }
+    var channelsUnread: Bool { chats.contains { $0.isChannel && !$0.isMuted && $0.unreadCount > 0 } }
 
     var visibleChats: [Chat] {
         let query = searchText.trimmingCharacters(in: .whitespaces).lowercased()
         return chats
-            .filter { showLocked ? $0.isLocked : (!$0.isLocked && $0.isArchived == showArchived) }
+            .filter { chat in
+                if showChannels { return chat.isChannel }
+                if chat.isChannel { return false }
+                return showLocked ? chat.isLocked : (!chat.isLocked && chat.isArchived == showArchived)
+            }
             .filter { chat in
                 switch filter {
                 case .all: true
@@ -276,6 +293,9 @@ final class ChatStore {
     func reveal(_ id: Chat.ID) {
         guard let chat = chat(id) else { return }
         isComposing = false
+        showStatus = false
+        statusViewer = nil
+        showChannels = chat.isChannel
         showLocked = chat.isLocked && showLocked
         showArchived = chat.isArchived
         if chat.isLocked && !showLocked { return openLocked() }
@@ -286,7 +306,13 @@ final class ChatStore {
         selectedChatID = id
         guard let id, let i = indexByID[id] else { return }
         Notifier.shared.clear(account: accountID, chat: id)
-        if chats[i].isGroup { bridge?.send(["cmd": "members", "chat": id]) } else { bridge?.send(["cmd": "subscribe", "chat": id]) }
+        if chats[i].isChannel {
+            bridge?.send(["cmd": "channel_open", "chat": id])
+        } else if chats[i].isGroup {
+            bridge?.send(["cmd": "members", "chat": id])
+        } else {
+            bridge?.send(["cmd": "subscribe", "chat": id])
+        }
         if chats[i].unreadCount > 0 {
             chats[i].unreadCount = 0
             sendReadReceipts(for: chats[i])
@@ -348,6 +374,7 @@ final class ChatStore {
     }
 
     func pruneExpired() {
+        pruneStatuses()
         var changed = false
         for i in chats.indices where chats[i].messages.contains(where: \.isExpired) {
             chats[i].messages.removeAll(where: \.isExpired)
@@ -404,6 +431,11 @@ final class ChatStore {
     }
 
     func composerBlock(for chat: Chat) -> String? {
+        if chat.isChannel {
+            return chat.channel?.isAdmin == true
+                ? "Publicar em canais ainda não está disponível no WattApp."
+                : "Somente administradores podem publicar neste canal."
+        }
         guard chat.isGroup, let profile = profiles[chat.id] else { return nil }
         if !profile.isMember { return "Você não faz mais parte deste grupo." }
         if profile.announce && !profile.selfAdmin { return "Somente admins podem enviar mensagens." }
@@ -507,6 +539,7 @@ final class ChatStore {
     }
 
     func loadOlder(_ chatID: Chat.ID) {
+        if chat(chatID)?.isChannel == true { return loadOlderChannel(chatID) }
         guard isConnected, !loadingOlder.contains(chatID),
               let oldest = chat(chatID)?.messages.first(where: { !$0.id.hasPrefix("tmp-") && !$0.isSystem }) else { return }
         loadingOlder.insert(chatID)
@@ -731,6 +764,7 @@ final class ChatStore {
     }
 
     private func enterLocked() {
+        leaveUpdates()
         isComposing = false
         showArchived = false
         showLocked = true
@@ -755,6 +789,7 @@ final class ChatStore {
     }
 
     func startComposing() {
+        leaveUpdates()
         isComposing = true
         bridge?.send(["cmd": "contacts"])
         if let selfJID { requestContactAvatar(selfJID) }
@@ -983,15 +1018,20 @@ final class ChatStore {
             "check_number": "Não foi possível verificar o número",
             "group": "Não foi possível alterar o grupo",
             "group_invite": "Não foi possível obter o link de convite",
-            "group_join": "Não foi possível entrar no grupo pelo link"
+            "group_join": "Não foi possível entrar no grupo pelo link",
+            "channels": "Não foi possível carregar seus canais",
+            "channel_messages": "Não foi possível carregar as atualizações do canal",
+            "channel_mute": "Não foi possível alterar as notificações do canal",
+            "channel_react": "Não foi possível reagir à atualização do canal",
+            "status_delete": "Não foi possível apagar o status"
         ]
         if context == "group_members" { return "Não foi possível alterar estes membros:" + raw[raw.index(after: colon)...] }
-        if ["mark_read", "played"].contains(context) { return nil }
+        if ["mark_read", "played", "status_seen", "channel_viewed"].contains(context) { return nil }
         return labels[context] ?? raw
     }
 
-    private static func isHidden(_ jid: String) -> Bool {
-        jid.hasSuffix("@newsletter") || jid.hasSuffix("@broadcast")
+    static func isHidden(_ jid: String) -> Bool {
+        jid.hasSuffix("@broadcast")
     }
 
     func deleteMessage(_ messageID: Message.ID, in chatID: Chat.ID) {
@@ -1035,6 +1075,7 @@ final class ChatStore {
     }
 
     func react(_ emoji: String, to messageID: Message.ID, in chatID: Chat.ID) {
+        if chat(chatID)?.isChannel == true { return reactInChannel(emoji, to: messageID, in: chatID) }
         guard let i = indexByID[chatID], let m = chats[i].messages.firstIndex(where: { $0.id == messageID }) else { return }
         let message = chats[i].messages[m]
         let value = message.reactions?["me"] == emoji ? "" : emoji
@@ -1122,6 +1163,7 @@ final class ChatStore {
     private func apply(_ events: [BridgeEvent]) {
         var touched = Set<Int>()
         for event in events {
+            if applyUpdate(event) { continue }
             switch event.type {
             case "qr":
                 if let code = event.code { connection = .waitingQR(code) }
@@ -1167,6 +1209,7 @@ final class ChatStore {
                 guard let jid = event.jid else { continue }
                 let i = ensureChat(jid, name: event.name ?? jid, isGroup: true)
                 chats[i].isArchived = false
+                leaveUpdates()
                 isComposing = false
                 showArchived = false
                 select(jid)
@@ -1421,9 +1464,12 @@ final class ChatStore {
             if chats[i].messages[m].poll == nil, let poll = event.poll { chats[i].messages[m].poll = poll }
             if chats[i].messages[m].location == nil, let location = event.location { chats[i].messages[m].location = location }
             if chats[i].messages[m].vcards == nil, let vcards = event.vcards { chats[i].messages[m].vcards = vcards }
+            if let serverID = event.serverId { chats[i].messages[m].serverID = serverID }
+            if let counts = event.reactionCounts { chats[i].messages[m].reactionCounts = counts.isEmpty ? nil : counts }
+            if let views = event.views { chats[i].messages[m].views = views }
             return nil
         }
-        let message = Message(
+        var message = Message(
             id: id,
             text: text,
             date: Date(timeIntervalSince1970: event.timestamp ?? Date.now.timeIntervalSince1970),
@@ -1468,6 +1514,9 @@ final class ChatStore {
             expiration: event.expiration,
             forwarded: event.forwarded
         )
+        message.serverID = event.serverId
+        message.reactionCounts = event.reactionCounts.flatMap { $0.isEmpty ? nil : $0 }
+        message.views = event.views
         if message.isExpired { return nil }
         if let target = event.pinTarget {
             if event.pinned ?? true {
@@ -1522,6 +1571,7 @@ final class ChatStore {
     }
 
     private func sendReadReceipts(for chat: Chat) {
+        if chat.isChannel { return markChannelViewed(chat, ids: nil) }
         let incoming = chat.messages.suffix(50).filter { !$0.isOutgoing }
         if chat.isGroup {
             let bySender = Dictionary(grouping: incoming) { $0.senderJID ?? "" }
@@ -1534,13 +1584,17 @@ final class ChatStore {
     }
 
     private func sendReadReceipts(ids: [String], chat: String, sender: String?, isGroup: Bool) {
+        if chat.hasSuffix("@newsletter") {
+            if let current = self.chat(chat) { markChannelViewed(current, ids: Set(ids)) }
+            return
+        }
         var command: [String: Any] = ["cmd": "mark_read", "chat": chat, "ids": ids]
         if isGroup, let sender { command["sender"] = sender }
         bridge?.send(command)
     }
 
     @discardableResult
-    private func ensureChat(_ jid: String, name: String, isGroup: Bool) -> Int {
+    func ensureChat(_ jid: String, name: String, isGroup: Bool) -> Int {
         if let i = indexByID[jid] { return i }
         chats.append(Chat(id: jid, title: name, isGroup: isGroup))
         indexByID[jid] = chats.count - 1
@@ -1580,7 +1634,7 @@ final class ChatStore {
         bridge?.send(command)
     }
 
-    private func updateMessage(chat: String?, id: String?, _ change: (inout Message) -> Void) {
+    func updateMessage(chat: String?, id: String?, _ change: (inout Message) -> Void) {
         guard let chat, let id, let i = indexByID[chat],
               let m = chats[i].messages.firstIndex(where: { $0.id == id }) else { return }
         change(&chats[i].messages[m])
@@ -1623,7 +1677,7 @@ final class ChatStore {
         connection = .failed(lastError ?? "A conexão foi encerrada")
     }
 
-    private func mutate(_ id: Chat.ID, _ change: (inout Chat) -> Void) {
+    func mutate(_ id: Chat.ID, _ change: (inout Chat) -> Void) {
         guard let i = indexByID[id] else { return }
         change(&chats[i])
         scheduleSave()
@@ -1678,7 +1732,7 @@ final class ChatStore {
         }
     }
 
-    private func scheduleSave() {
+    func scheduleSave() {
         onUnreadChange?()
         saveTask?.cancel()
         saveTask = Task { [weak self] in
@@ -1696,5 +1750,6 @@ final class ChatStore {
         }
         guard let data = try? JSONEncoder().encode(trimmed) else { return }
         try? data.write(to: cacheURL, options: .atomic)
+        saveStatuses()
     }
 }
