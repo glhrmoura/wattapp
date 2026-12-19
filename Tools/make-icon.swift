@@ -45,7 +45,7 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: -12 * u), blur: 26 * u, color: color(0x000000, 0.45))
         ctx.addPath(shape)
-        ctx.setFillColor(color(0x050807))
+        ctx.setFillColor(color(0x161618))
         ctx.fillPath()
         ctx.restoreGState()
     }
@@ -59,29 +59,31 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
     tail.addQuadCurve(to: p(198, 184), control: p(176, 176))
     tail.addCurve(to: p(318, 236), control1: p(240, 204), control2: p(280, 222))
     tail.closeSubpath()
-    let anchor = p(432, 452)
-    let target = p(418, 428)
-    let grow: CGFloat = 1.13
-    var fit = CGAffineTransform(translationX: target.x, y: target.y).scaledBy(x: grow, y: grow).translatedBy(x: -anchor.x, y: -anchor.y)
-    let bubble = disc.union(tail).copy(using: &fit)!
+    let raw = disc.union(tail)
+    let strokeWidth = 46 * u
+    let rawBounds = raw.boundingBoxOfPath.insetBy(dx: -strokeWidth / 2, dy: -strokeWidth / 2)
+    let frame = body.insetBy(dx: 82 * u, dy: 82 * u)
+    let grow = min(frame.width / rawBounds.width, frame.height / rawBounds.height)
+    var fit = CGAffineTransform(translationX: frame.midX, y: frame.midY).scaledBy(x: grow, y: grow).translatedBy(x: -rawBounds.midX, y: -rawBounds.midY)
+    let bubble = raw.copy(using: &fit)!
     let top: CGFloat = 720, bottom: CGFloat = 184, left: CGFloat = 152, right: CGFloat = 688
 
     let boltCenter = p(420, 452).applying(fit)
-    let boltScale = 9.6 * u
+    let boltScale = 9.6 * u * grow / 1.13
     let boltPoints: [(CGFloat, CGFloat)] = [(5, 21), (-12, -1), (-0.5, -1), (-5, -21), (12, 2.5), (0.5, 2.5)]
     let bolt = polygon(boltPoints.map { CGPoint(x: boltCenter.x + $0.0 * boltScale, y: boltCenter.y + $0.1 * boltScale) }, radius: 1.5 * boltScale)
 
     let neon = gradient([color(0xC2FF7F), color(0x2BE38A), color(0x14C9AE)], [0, 0.5, 1])
 
     clipped(ctx, shape) {
-        ctx.drawLinearGradient(gradient([color(0x111A16), color(0x090E0C), color(0x040706)], [0, 0.55, 1]), start: p(412, 824), end: p(412, 0), options: all)
+        ctx.drawLinearGradient(gradient([color(0x2C2C2F), color(0x1E1E21), color(0x141416)], [0, 0.55, 1]), start: p(412, 824), end: p(412, 0), options: all)
         ctx.drawRadialGradient(gradient([color(0x2BE38A, 0.24), color(0x2BE38A, 0)], [0, 1]), startCenter: p(412, 450), startRadius: 0, endCenter: p(412, 450), endRadius: 430 * u, options: [])
 
         clipped(ctx, bubble) {
             ctx.drawLinearGradient(gradient([color(0x2BE38A, 0.12), color(0x2BE38A, 0.02)], [0, 1]), start: p(412, top), end: p(412, bottom), options: all)
         }
 
-        let outline = bubble.copy(strokingWithWidth: 46 * u, lineCap: .round, lineJoin: .round, miterLimit: 4)
+        let outline = bubble.copy(strokingWithWidth: strokeWidth, lineCap: .round, lineJoin: .round, miterLimit: 4)
         for (path, blur) in [(outline as CGPath, 52 * u), (bolt, 64 * u)] {
             ctx.saveGState()
             ctx.setShadow(offset: .zero, blur: blur, color: color(0x2BE38A, 0.9))
