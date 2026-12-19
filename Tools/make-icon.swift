@@ -59,11 +59,15 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
     tail.addQuadCurve(to: p(198, 184), control: p(176, 176))
     tail.addCurve(to: p(318, 236), control1: p(240, 204), control2: p(280, 222))
     tail.closeSubpath()
-    let bubble = disc.union(tail)
+    let anchor = p(432, 452)
+    let target = p(418, 428)
+    let grow: CGFloat = 1.13
+    var fit = CGAffineTransform(translationX: target.x, y: target.y).scaledBy(x: grow, y: grow).translatedBy(x: -anchor.x, y: -anchor.y)
+    let bubble = disc.union(tail).copy(using: &fit)!
     let top: CGFloat = 720, bottom: CGFloat = 184, left: CGFloat = 152, right: CGFloat = 688
 
-    let boltCenter = p(420, 452)
-    let boltScale = 7.8 * u
+    let boltCenter = p(420, 452).applying(fit)
+    let boltScale = 9.6 * u
     let boltPoints: [(CGFloat, CGFloat)] = [(5, 21), (-12, -1), (-0.5, -1), (-5, -21), (12, 2.5), (0.5, 2.5)]
     let bolt = polygon(boltPoints.map { CGPoint(x: boltCenter.x + $0.0 * boltScale, y: boltCenter.y + $0.1 * boltScale) }, radius: 1.5 * boltScale)
 
@@ -77,7 +81,7 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
             ctx.drawLinearGradient(gradient([color(0x2BE38A, 0.12), color(0x2BE38A, 0.02)], [0, 1]), start: p(412, top), end: p(412, bottom), options: all)
         }
 
-        let outline = bubble.copy(strokingWithWidth: 36 * u, lineCap: .round, lineJoin: .round, miterLimit: 4)
+        let outline = bubble.copy(strokingWithWidth: 46 * u, lineCap: .round, lineJoin: .round, miterLimit: 4)
         for (path, blur) in [(outline as CGPath, 52 * u), (bolt, 64 * u)] {
             ctx.saveGState()
             ctx.setShadow(offset: .zero, blur: blur, color: color(0x2BE38A, 0.9))
@@ -89,7 +93,7 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
             ctx.restoreGState()
         }
 
-        let core = bubble.copy(strokingWithWidth: 9 * u, lineCap: .round, lineJoin: .round, miterLimit: 4)
+        let core = bubble.copy(strokingWithWidth: 12 * u, lineCap: .round, lineJoin: .round, miterLimit: 4)
         clipped(ctx, core) {
             ctx.setFillColor(color(0xF2FFF6, 0.85))
             ctx.fill(body)
