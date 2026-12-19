@@ -45,7 +45,7 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
         ctx.saveGState()
         ctx.setShadow(offset: CGSize(width: 0, height: -12 * u), blur: 26 * u, color: color(0x000000, 0.45))
         ctx.addPath(shape)
-        ctx.setFillColor(color(0x161618))
+        ctx.setFillColor(color(0x050807))
         ctx.fillPath()
         ctx.restoreGState()
     }
@@ -61,10 +61,10 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
     tail.closeSubpath()
     let raw = disc.union(tail)
     let strokeWidth = 46 * u
-    let rawBounds = raw.boundingBoxOfPath.insetBy(dx: -strokeWidth / 2, dy: -strokeWidth / 2)
-    let frame = body.insetBy(dx: 82 * u, dy: 82 * u)
-    let grow = min(frame.width / rawBounds.width, frame.height / rawBounds.height)
-    var fit = CGAffineTransform(translationX: frame.midX, y: frame.midY).scaledBy(x: grow, y: grow).translatedBy(x: -rawBounds.midX, y: -rawBounds.midY)
+    let outerDiameter = 540 * u
+    let grow = (outerDiameter - strokeWidth) / (radius * 2)
+    let rawBounds = raw.boundingBoxOfPath.insetBy(dx: -strokeWidth / (2 * grow), dy: -strokeWidth / (2 * grow))
+    var fit = CGAffineTransform(translationX: body.midX, y: body.midY + 16 * u).scaledBy(x: grow, y: grow).translatedBy(x: -rawBounds.midX, y: -rawBounds.midY)
     let bubble = raw.copy(using: &fit)!
     let top: CGFloat = 720, bottom: CGFloat = 184, left: CGFloat = 152, right: CGFloat = 688
 
@@ -76,7 +76,7 @@ func drawArtwork(_ ctx: CGContext, in body: CGRect, cornerRadius: CGFloat) {
     let neon = gradient([color(0xC2FF7F), color(0x2BE38A), color(0x14C9AE)], [0, 0.5, 1])
 
     clipped(ctx, shape) {
-        ctx.drawLinearGradient(gradient([color(0x2C2C2F), color(0x1E1E21), color(0x141416)], [0, 0.55, 1]), start: p(412, 824), end: p(412, 0), options: all)
+        ctx.drawLinearGradient(gradient([color(0x111A16), color(0x090E0C), color(0x040706)], [0, 0.55, 1]), start: p(412, 824), end: p(412, 0), options: all)
         ctx.drawRadialGradient(gradient([color(0x2BE38A, 0.24), color(0x2BE38A, 0)], [0, 1]), startCenter: p(412, 450), startRadius: 0, endCenter: p(412, 450), endRadius: 430 * u, options: [])
 
         clipped(ctx, bubble) {
